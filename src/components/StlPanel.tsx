@@ -5,13 +5,18 @@ import type { StlBaseShape, StlConfig } from '../lib/types';
 interface StlPanelProps {
   config: StlConfig;
   onChange: (next: StlConfig) => void;
-  stlResult: StlGenerationResult;
+  stlResult: StlGenerationResult | null;
 }
 
 export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
-  const layer020 = Math.round(stlResult.colorSwapZMm / 0.2) + 1;
-  const layer016 = Math.round(stlResult.colorSwapZMm / 0.16) + 1;
-  const smallModuleWarning = stlResult.moduleSizeMm < 0.85;
+  const colorSwapZMm = stlResult?.colorSwapZMm ?? config.baseThicknessMm;
+  const totalDepthMm =
+    stlResult?.dimensionsMm.depth ??
+    config.baseThicknessMm +
+      Math.max(config.reliefHeightMm, config.raisedBorder ? config.borderHeightMm : 0);
+  const layer020 = Math.round(colorSwapZMm / 0.2) + 1;
+  const layer016 = Math.round(colorSwapZMm / 0.16) + 1;
+  const smallModuleWarning = stlResult ? stlResult.moduleSizeMm < 0.85 : false;
 
   return (
     <div className="panel-section">
@@ -21,18 +26,20 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
           <Layers size={18} />
           <div>
             <strong>Filament Color Swap Height</strong>
-            <div className="filament-z">Z = {stlResult.colorSwapZMm.toFixed(2)} mm</div>
+            <div className="filament-z">Z = {colorSwapZMm.toFixed(2)} mm</div>
           </div>
         </div>
         <p className="filament-details">
           Pause / M600 at <strong>Layer {layer020}</strong> (0.20mm layers) or{' '}
           <strong>Layer {layer016}</strong> (0.16mm layers). Total height:{' '}
-          <strong>{stlResult.dimensionsMm.depth.toFixed(2)} mm</strong>.
+          <strong>{totalDepthMm.toFixed(2)} mm</strong>.
         </p>
-        <div className="filament-metrics">
-          <span>Module pitch: {stlResult.moduleSizeMm.toFixed(2)} mm</span>
-          <span>Triangles: {stlResult.triangleCount.toLocaleString()}</span>
-        </div>
+        {stlResult && (
+          <div className="filament-metrics">
+            <span>Module pitch: {stlResult.moduleSizeMm.toFixed(2)} mm</span>
+            <span>Triangles: {stlResult.triangleCount.toLocaleString()}</span>
+          </div>
+        )}
         {smallModuleWarning && (
           <p className="filament-warn">
             <Printer size={14} /> Module pitch is under 0.85 mm — consider increasing physical size or shortening the payload for crisp 0.4 mm nozzle printing.

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { listHostedSlugs } from '../githubApi';
 import {
   buildGitHubNewFileUrl,
   generateHostedPageHtml,
@@ -7,13 +8,21 @@ import {
   getHostedRepoPath,
   normalizeSlug,
   parseHostedRecordFromHtml,
+  sanitizeSlugInput,
   validateHttpUrl,
   validateSafeLinkUrl,
   validateSlug,
 } from '../hostedPages';
 
 describe('Hosted Pages Security & XSS Prevention', () => {
-  it('validates and normalizes slugs safely', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('validates and normalizes slugs safely while allowing hyphens during typing', () => {
+    expect(sanitizeSlugInput('my-')).toBe('my-');
+    expect(sanitizeSlugInput('My Campaign ')).toBe('my-campaign-');
+    expect(sanitizeSlugInput('---my--link')).toBe('my-link');
     expect(normalizeSlug('  My Campaign_2026! ')).toBe('my-campaign-2026');
     expect(validateSlug('demo-link').valid).toBe(true);
     expect(validateSlug('../etc/passwd').valid).toBe(false);
@@ -21,6 +30,47 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     expect(validateSlug('-bad').valid).toBe(false);
     expect(validateSlug('index').valid).toBe(false);
     expect(validateSlug('').valid).toBe(false);
+  });
+
+  it('skips invalid or reserved directories when listing hosted slugs', async () => {
+    const validHtml = generateRedirectHtml({
+      kind: 'redirect',
+      slug: 'demo-link',
+      targetUrl: 'https://example.com',
+      title: 'Demo',
+      updatedAt: '2026-11-30T00:00:00Z',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/contents/public/r?')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'Invalid_Folder', path: 'public/r/Invalid_Folder', type: 'dir', sha: '1' },
+            { name: 'api', path: 'public/r/api', type: 'dir', sha: '2' },
+            { name: 'demo-link', path: 'public/r/demo-link', type: 'dir', sha: '3' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/contents/public/r/demo-link/index.html')) {
+        return new Response(
+          JSON.stringify({
+            sha: 'abc',
+            encoding: 'base64',
+            path: 'public/r/demo-link/index.html',
+            content: Buffer.from(validHtml, 'utf8').toString('base64'),
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const items = await listHostedSlugs();
+    expect(items).toHaveLength(1);
+    expect(items[0]?.slug).toBe('demo-link');
+    expect(items[0]?.record?.kind).toBe('redirect');
   });
 
   it('rejects dangerous URL schemes in redirects and hosted links', () => {

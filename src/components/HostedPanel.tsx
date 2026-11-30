@@ -26,6 +26,7 @@ import {
   normalizeSlug,
   REPO_NAME,
   REPO_OWNER,
+  sanitizeSlugInput,
   validateHttpUrl,
   validateSlug,
 } from '../lib/hostedPages';
@@ -256,7 +257,7 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
     a.href = url;
     a.download = `${draft.slug}-index.html`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const githubNewFileUrl =
@@ -309,7 +310,8 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
             id="host-slug"
             placeholder="my-campaign"
             value={draft.slug}
-            onChange={(e) => onChange({ ...draft, slug: normalizeSlug(e.target.value) })}
+            onChange={(e) => onChange({ ...draft, slug: sanitizeSlugInput(e.target.value) })}
+            onBlur={() => onChange({ ...draft, slug: normalizeSlug(draft.slug) })}
           />
           {publicUrl ? (
             <span className="hint-text">

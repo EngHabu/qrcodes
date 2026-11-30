@@ -44,6 +44,7 @@ export function App() {
   const [pngResolution, setPngResolution] = useState<PngResolution>(1024);
   const [copiedSvg, setCopiedSvg] = useState(false);
   const [exportingPng, setExportingPng] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const [payload, setPayload] = useState(createDefaultPayloadState);
   const [hostedDraft, setHostedDraft] = useState(createDefaultHostedDraft);
@@ -66,15 +67,34 @@ export function App() {
     [effectivePayload],
   );
 
-  const rendered2d = useMemo(
-    () => renderQrSvg(effectivePayload || ' ', style, 512),
-    [effectivePayload, style],
-  );
+  const rendered2dState = useMemo(() => {
+    try {
+      return {
+        result: renderQrSvg(effectivePayload || ' ', style, 512),
+        error: null as string | null,
+      };
+    } catch (err) {
+      return {
+        result: null,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Payload is too large for a QR code. Shorten the content or lower the error correction level.',
+      };
+    }
+  }, [effectivePayload, style]);
 
-  const stlResult = useMemo(
-    () => generateQrStl(effectivePayload || ' ', style, stlConfig),
-    [effectivePayload, style, stlConfig],
-  );
+  const rendered2d = rendered2dState.result;
+  const qrRenderError = rendered2dState.error;
+
+  const stlResult = useMemo(() => {
+    if (!rendered2d) return null;
+    try {
+      return generateQrStl(effectivePayload || ' ', style, stlConfig);
+    } catch {
+      return null;
+    }
+  }, [effectivePayload, style, stlConfig, rendered2d]);
 
   const fileStem = useMemo(() => {
     if (mode === 'hosted' && hostedDraft.slug) {
@@ -84,31 +104,41 @@ export function App() {
   }, [mode, hostedDraft.kind, hostedDraft.slug, payload.type]);
 
   const handleDownloadSvg = () => {
+    if (!rendered2d) return;
+    setExportError(null);
     const blob = new Blob([rendered2d.svg], { type: 'image/svg+xml;charset=utf-8' });
     triggerDownload(blob, `${fileStem}.svg`);
   };
 
   const handleCopySvg = async () => {
+    if (!rendered2d) return;
+    setExportError(null);
     try {
       await navigator.clipboard.writeText(rendered2d.svg);
       setCopiedSvg(true);
       setTimeout(() => setCopiedSvg(false), 1800);
     } catch {
-      // Fallback ignored if clipboard unavailable
+      setExportError('Unable to copy SVG to clipboard in this browser.');
     }
   };
 
   const handleDownloadPng = async () => {
+    if (!rendered2d) return;
     setExportingPng(true);
+    setExportError(null);
     try {
       const blob = await renderSvgToPngBlob(rendered2d.svg, pngResolution);
       triggerDownload(blob, `${fileStem}-${pngResolution}px.png`);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to export PNG.');
     } finally {
       setExportingPng(false);
     }
   };
 
   const handleDownloadStl = () => {
+    if (!stlResult) return;
+    setExportError(null);
     const blob = new Blob([stlResult.buffer], { type: 'application/octet-stream' });
     triggerDownload(blob, `${fileStem}-${stlConfig.sizeMm}mm.stl`);
   };
@@ -261,13 +291,20 @@ export function App() {
               </div>
             </div>
 
-            {previewMode === '2d' ? (
+            {qrRenderError || !rendered2d ? (
+              <div className="stl-preview-fallback" role="alert">
+                <strong>Unable to generate QR code</strong>
+                <p className="error-text">
+                  {qrRenderError ?? 'Payload exceeds maximum QR code capacity.'}
+                </p>
+              </div>
+            ) : previewMode === '2d' ? (
               <div
                 className={`qr-stage ${style.transparentBackground ? 'checkerboard' : ''}`}
                 data-testid="qr-svg-preview"
                 dangerouslySetInnerHTML={{ __html: rendered2d.svg }}
               />
-            ) : (
+            ) : stlResult ? (
               <Suspense
                 fallback={
                   <div className="stl-preview-fallback">Loading interactive 3D preview…</div>
@@ -280,23 +317,25 @@ export function App() {
                   inverted={stlConfig.inverted}
                 />
               </Suspense>
+            ) : (
+              <div className="stl-preview-fallback">3D preview unavailable for current payload.</div>
             )}
 
             {/* Metadata strip */}
             <div className="meta-strip">
               <div>
                 <span className="meta-k">Version</span>
-                <strong>v{rendered2d.matrix.version}</strong>
+                <strong>{rendered2d ? `v${rendered2d.matrix.version}` : '—'}</strong>
               </div>
               <div>
                 <span className="meta-k">Grid</span>
                 <strong>
-                  {rendered2d.matrix.size}×{rendered2d.matrix.size}
+                  {rendered2d ? `${rendered2d.matrix.size}×${rendered2d.matrix.size}` : '—'}
                 </strong>
               </div>
               <div>
                 <span className="meta-k">ECC</span>
-                <strong>{rendered2d.effectiveEcc}</strong>
+                <strong>{rendered2d ? rendered2d.effectiveEcc : style.errorCorrectionLevel}</strong>
               </div>
               <div>
                 <span className="meta-k">Payload</span>
@@ -320,7 +359,7 @@ export function App() {
                 <button
                   type="button"
                   className="btn-primary flex-1"
-                  disabled={exportingPng}
+                  disabled={exportingPng || !rendered2d}
                   onClick={handleDownloadPng}
                 >
                   <Download size={15} />
@@ -329,26 +368,49 @@ export function App() {
               </div>
 
               <div className="export-row">
-                <button type="button" className="btn-secondary flex-1" onClick={handleDownloadSvg}>
+                <button
+                  type="button"
+                  className="btn-secondary flex-1"
+                  disabled={!rendered2d}
+                  onClick={handleDownloadSvg}
+                >
                   <Download size={15} />
                   <span>Download SVG</span>
                 </button>
-                <button type="button" className="btn-secondary" onClick={handleCopySvg}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={!rendered2d}
+                  onClick={handleCopySvg}
+                >
                   {copiedSvg ? <Check size={15} /> : <Copy size={15} />}
                   <span>{copiedSvg ? 'Copied' : 'Copy SVG'}</span>
                 </button>
               </div>
 
-              <button type="button" className="btn-accent full-width" onClick={handleDownloadStl}>
+              <button
+                type="button"
+                className="btn-accent full-width"
+                disabled={!stlResult}
+                onClick={handleDownloadStl}
+              >
                 <Box size={16} />
                 <span>
-                  Download 3D STL ({stlConfig.sizeMm}mm ·{' '}
-                  {(stlResult.buffer.byteLength / 1024).toFixed(0)} KB)
+                  {stlResult
+                    ? `Download 3D STL (${stlConfig.sizeMm}mm · ${(stlResult.buffer.byteLength / 1024).toFixed(0)} KB)`
+                    : 'Download 3D STL (unavailable)'}
                 </span>
               </button>
+              {exportError && (
+                <p className="error-text" role="alert">
+                  {exportError}
+                </p>
+              )}
               <div className="stl-quick-meta">
                 Watertight Binary STL · Filament swap at{' '}
-                <strong>Z = {stlResult.colorSwapZMm.toFixed(2)} mm</strong>
+                <strong>
+                  Z = {(stlResult?.colorSwapZMm ?? stlConfig.baseThicknessMm).toFixed(2)} mm
+                </strong>
               </div>
             </div>
           </div>

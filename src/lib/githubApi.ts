@@ -5,6 +5,7 @@ import {
   REPO_BRANCH,
   REPO_NAME,
   REPO_OWNER,
+  validateSlug,
 } from './hostedPages';
 import type { HostedRecordKind, HostedRepoFile } from './types';
 
@@ -131,7 +132,7 @@ export async function listHostedSlugs(token?: string): Promise<HostedRepoFile[]>
     const entries = (await res.json()) as GitHubDirEntry[];
     if (!Array.isArray(entries)) return;
 
-    const dirs = entries.filter((e) => e.type === 'dir');
+    const dirs = entries.filter((e) => e.type === 'dir' && validateSlug(e.name).valid);
     for (const dir of dirs) {
       const filePath = `${dir.path}/index.html`;
       try {

@@ -15,6 +15,15 @@ export const PAGES_BASE_URL = 'https://enghabu.github.io/qrcodes';
 const SLUG_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const RESERVED_SLUGS = new Set(['index', 'assets', 'r', 'p', 'data', 'api', 'new', 'edit']);
 
+export function sanitizeSlugInput(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, 64);
+}
+
 export function normalizeSlug(raw: string): string {
   return raw
     .trim()

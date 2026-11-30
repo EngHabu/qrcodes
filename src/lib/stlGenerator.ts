@@ -504,9 +504,10 @@ export function generateQrStl(
   const borderW = stlConfig.raisedBorder ? Math.max(0.8, Math.min(sizeMm * 0.15, stlConfig.borderWidthMm)) : 0;
   const borderH = stlConfig.raisedBorder ? Math.max(0.2, Math.min(8, stlConfig.borderHeightMm)) : 0;
 
-  const circularLayout = style.circular.enabled
-    ? computeCircularLayout(matrix, quiet, style.circular)
-    : null;
+  const circularLayout =
+    style.circular.enabled && !stlConfig.inverted
+      ? computeCircularLayout(matrix, quiet, style.circular)
+      : null;
 
   const effectiveShape = stlConfig.baseShape;
   const mesh = new MeshBuilder();

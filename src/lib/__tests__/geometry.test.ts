@@ -249,4 +249,22 @@ describe('Binary STL Watertight Manifold Generation', () => {
       expect(report.bounds.width).toBeCloseTo(stlConfig.sizeMm, 0);
     });
   }
+
+  it('does not shrink inverted STL module pitch when circular mode is enabled', () => {
+    const squareStyle = createDefaultStyleConfig();
+    squareStyle.circular.enabled = false;
+    const circularStyle = createDefaultStyleConfig();
+    circularStyle.circular.enabled = true;
+
+    const stlConfig: StlConfig = {
+      ...createDefaultStlConfig(),
+      baseShape: 'square',
+      inverted: true,
+    };
+
+    const resSquare = generateQrStl('https://enghabu.github.io/qrcodes/', squareStyle, stlConfig);
+    const resCircular = generateQrStl('https://enghabu.github.io/qrcodes/', circularStyle, stlConfig);
+
+    expect(resCircular.moduleSizeMm).toBeCloseTo(resSquare.moduleSizeMm, 4);
+  });
 });

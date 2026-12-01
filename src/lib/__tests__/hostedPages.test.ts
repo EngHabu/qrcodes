@@ -152,6 +152,10 @@ describe('Hosted Pages Security & XSS Prevention', () => {
         firstName: 'Ada',
         lastName: '<script>x</script>',
         organization: 'Open Lab',
+        phones: [
+          { type: 'CELL', number: '+1-555-0100' },
+          { type: 'WORK', number: '+1-555-0199' },
+        ],
         email: 'public@example.com',
         url: 'https://example.com',
       },
@@ -165,6 +169,10 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     expect(html).not.toContain('" onclick="alert(1)"');
     expect(html).toContain('Save Contact (.vcf)');
     expect(html).toContain('data:text/vcard;charset=utf-8,');
+    expect(html).toContain('<dt>Mobile</dt><dd><a href="tel:+15550100">+1-555-0100</a></dd>');
+    expect(html).toContain('<dt>Work Phone</dt><dd><a href="tel:+15550199">+1-555-0199</a></dd>');
+    expect(html).toContain(encodeURIComponent('TEL;TYPE=CELL:+1-555-0100'));
+    expect(html).toContain(encodeURIComponent('TEL;TYPE=WORK:+1-555-0199'));
 
     // Only the non-executable application/json script block exists
     const scriptTags = html.match(/<script\b[^>]*>/gi) ?? [];
@@ -177,6 +185,10 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     if (parsed?.kind === 'page') {
       expect(parsed.title).toBe('<script>evil()</script> & Co.');
       expect(parsed.links).toHaveLength(2);
+      expect(parsed.vcard?.phones).toEqual([
+        { type: 'CELL', number: '+1-555-0100' },
+        { type: 'WORK', number: '+1-555-0199' },
+      ]);
     }
   });
 

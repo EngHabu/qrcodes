@@ -8,8 +8,42 @@ import type {
   TextPayload,
   UrlPayload,
   VCardPayload,
+  VCardPhone,
+  VCardPhoneType,
   WifiPayload,
 } from './types';
+
+export const VCARD_PHONE_TYPES: ReadonlyArray<{ value: VCardPhoneType; label: string }> = [
+  { value: 'CELL', label: 'Mobile' },
+  { value: 'WORK', label: 'Work' },
+  { value: 'HOME', label: 'Home' },
+  { value: 'FAX', label: 'Fax' },
+  { value: 'OTHER', label: 'Other' },
+];
+
+const VALID_VCARD_PHONE_TYPES = new Set<string>(VCARD_PHONE_TYPES.map((t) => t.value));
+
+export function normalizeVCardPhones(vcard?: Partial<VCardPayload>): VCardPhone[] {
+  if (!vcard) return [];
+  if (Array.isArray(vcard.phones)) {
+    return vcard.phones
+      .filter((item): item is VCardPhone => Boolean(item) && typeof item.number === 'string')
+      .map((item) => ({
+        type: VALID_VCARD_PHONE_TYPES.has(item.type) ? item.type : 'CELL',
+        number: item.number,
+      }));
+  }
+  if (typeof vcard.phone === 'string' && vcard.phone.trim()) {
+    return [{ type: 'CELL', number: vcard.phone }];
+  }
+  return [];
+}
+
+export function getNextDefaultPhoneType(existing: ReadonlyArray<VCardPhone>): VCardPhoneType {
+  const used = new Set(existing.map((p) => p.type));
+  const preferredOrder: VCardPhoneType[] = ['CELL', 'WORK', 'HOME', 'OTHER', 'FAX'];
+  return preferredOrder.find((t) => !used.has(t)) ?? 'CELL';
+}
 
 function escapeVCardValue(value: string): string {
   return value
@@ -82,8 +116,14 @@ export function encodeVCard(payload: VCardPayload): string {
   if (payload.title.trim()) {
     lines.push(`TITLE:${escapeVCardValue(payload.title.trim())}`);
   }
-  if (payload.phone.trim()) {
-    lines.push(`TEL;TYPE=CELL:${payload.phone.trim()}`);
+  for (const entry of normalizeVCardPhones(payload)) {
+    const cleanedNumber = entry.number.trim().replace(/[\r\n]+/g, '');
+    if (!cleanedNumber) continue;
+    if (entry.type === 'OTHER') {
+      lines.push(`TEL:${cleanedNumber}`);
+    } else {
+      lines.push(`TEL;TYPE=${entry.type}:${cleanedNumber}`);
+    }
   }
   if (payload.email.trim()) {
     lines.push(`EMAIL:${payload.email.trim()}`);
@@ -270,7 +310,7 @@ export function createDefaultPayloadState(): QrPayloadState {
       lastName: 'Rivera',
       organization: 'Acme Studio',
       title: 'Product Engineer',
-      phone: '+1-555-0100',
+      phones: [{ type: 'CELL', number: '+1-555-0100' }],
       email: 'alex@example.com',
       url: 'https://example.com',
       street: '123 Maker Way',

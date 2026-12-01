@@ -19,12 +19,21 @@ export interface TextPayload {
   text: string;
 }
 
+export type VCardPhoneType = 'CELL' | 'WORK' | 'HOME' | 'FAX' | 'OTHER';
+
+export interface VCardPhone {
+  type: VCardPhoneType;
+  number: string;
+}
+
 export interface VCardPayload {
   firstName: string;
   lastName: string;
   organization: string;
   title: string;
-  phone: string;
+  phones: VCardPhone[];
+  /** @deprecated Legacy single-phone field kept for backward compatibility with older hosted pages. */
+  phone?: string;
   email: string;
   url: string;
   street: string;

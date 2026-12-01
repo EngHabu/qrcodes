@@ -28,13 +28,20 @@ describe('QR Payload Encoders', () => {
     expect(encodeText({ text: 'Hello\nWorld 123!' })).toBe('Hello\nWorld 123!');
   });
 
-  it('encodes vCard 3.0 with escaping for special characters', () => {
+  it('encodes vCard 3.0 with escaping for special characters and multiple phone numbers', () => {
     const vcf = encodeVCard({
       firstName: 'Ada',
       lastName: 'Lovelace;Jr',
       organization: 'Analytical, Inc.',
       title: 'Chief Architect',
-      phone: '+44-20-7946-0958',
+      phones: [
+        { type: 'CELL', number: '+44-20-7946-0958' },
+        { type: 'WORK', number: '+44-20-7946-0100' },
+        { type: 'HOME', number: '+44-20-7946-0200' },
+        { type: 'FAX', number: '+44-20-7946-0300' },
+        { type: 'OTHER', number: '+44-20-7946-0400' },
+        { type: 'CELL', number: '   ' },
+      ],
       email: 'ada@example.com',
       url: 'example.org',
       street: '10 Downing St',
@@ -51,11 +58,38 @@ describe('QR Payload Encoders', () => {
     expect(vcf).toContain('ORG:Analytical\\, Inc.');
     expect(vcf).toContain('TITLE:Chief Architect');
     expect(vcf).toContain('TEL;TYPE=CELL:+44-20-7946-0958');
+    expect(vcf).toContain('TEL;TYPE=WORK:+44-20-7946-0100');
+    expect(vcf).toContain('TEL;TYPE=HOME:+44-20-7946-0200');
+    expect(vcf).toContain('TEL;TYPE=FAX:+44-20-7946-0300');
+    expect(vcf).toContain('TEL:+44-20-7946-0400');
+    expect(vcf.match(/^TEL/gm)).toHaveLength(5);
     expect(vcf).toContain('EMAIL:ada@example.com');
     expect(vcf).toContain('URL:https://example.org');
     expect(vcf).toContain('ADR;TYPE=WORK:;;10 Downing St;London;;SW1A;UK');
     expect(vcf).toContain('NOTE:Line 1\\nLine 2');
     expect(vcf).toContain('END:VCARD');
+  });
+
+  it('supports legacy single-phone vCard fallback and strips line breaks in phone numbers', () => {
+    const legacyVcf = encodeVCard({
+      firstName: 'Grace',
+      lastName: 'Hopper',
+      organization: '',
+      title: '',
+      phones: undefined as unknown as [],
+      phone: '+1-555-0199\r\nEMAIL:injected@example.com',
+      email: '',
+      url: '',
+      street: '',
+      city: '',
+      state: '',
+      zip: '',
+      country: '',
+      note: '',
+    });
+
+    expect(legacyVcf).toContain('TEL;TYPE=CELL:+1-555-0199EMAIL:injected@example.com');
+    expect(legacyVcf).not.toContain('\r\nEMAIL:injected@example.com');
   });
 
   it('encodes Wi-Fi credentials with proper special character escaping and open networks', () => {

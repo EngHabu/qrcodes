@@ -168,7 +168,10 @@ describe('Automated QR Scannability Verification (jsQR)', () => {
       lastName: 'Rivera',
       organization: 'QR Studio',
       title: 'Engineer',
-      phone: '+1-555-0100',
+      phones: [
+        { type: 'CELL', number: '+1-555-0100' },
+        { type: 'WORK', number: '+1-555-0199' },
+      ],
       email: 'alex@example.com',
       url: 'https://example.com',
       street: '',

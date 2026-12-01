@@ -11,6 +11,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
+  getNextDefaultPhoneType,
+  normalizeVCardPhones,
+  VCARD_PHONE_TYPES,
+} from '../lib/encoders';
+import {
   clearStoredPat,
   listHostedSlugs,
   loadStoredPat,
@@ -36,6 +41,8 @@ import type {
   HostedRecordKind,
   HostedRedirectData,
   HostedRepoFile,
+  VCardPhone,
+  VCardPhoneType,
 } from '../lib/types';
 
 export interface HostedDraftState {
@@ -52,7 +59,7 @@ export interface HostedDraftState {
   vcardLast: string;
   vcardOrg: string;
   vcardTitle: string;
-  vcardPhone: string;
+  vcardPhones: VCardPhone[];
   vcardEmail: string;
   vcardUrl: string;
 }
@@ -72,7 +79,7 @@ export function createDefaultHostedDraft(): HostedDraftState {
     vcardLast: 'Rivera',
     vcardOrg: 'Public Org',
     vcardTitle: 'Engineer',
-    vcardPhone: '',
+    vcardPhones: [{ type: 'CELL', number: '' }],
     vcardEmail: 'hello@example.com',
     vcardUrl: 'https://example.com',
   };
@@ -161,7 +168,7 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
                   lastName: draft.vcardLast,
                   organization: draft.vcardOrg,
                   title: draft.vcardTitle,
-                  phone: draft.vcardPhone,
+                  phones: draft.vcardPhones,
                   email: draft.vcardEmail,
                   url: draft.vcardUrl,
                 }
@@ -240,7 +247,10 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
         vcardLast: item.record.vcard?.lastName ?? '',
         vcardOrg: item.record.vcard?.organization ?? '',
         vcardTitle: item.record.vcard?.title ?? '',
-        vcardPhone: item.record.vcard?.phone ?? '',
+        vcardPhones: (() => {
+          const loaded = normalizeVCardPhones(item.record.vcard);
+          return loaded.length > 0 ? loaded : [{ type: 'CELL', number: '' }];
+        })(),
         vcardEmail: item.record.vcard?.email ?? '',
         vcardUrl: item.record.vcard?.url ?? '',
       });
@@ -438,22 +448,78 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="hvc-phone">Public Phone</label>
+                    <label htmlFor="hvc-url">Website</label>
                     <input
-                      id="hvc-phone"
-                      value={draft.vcardPhone}
-                      onChange={(e) => onChange({ ...draft, vcardPhone: e.target.value })}
+                      id="hvc-url"
+                      value={draft.vcardUrl}
+                      onChange={(e) => onChange({ ...draft, vcardUrl: e.target.value })}
                     />
                   </div>
                 </div>
-                <div className="field">
-                  <label htmlFor="hvc-url">Website</label>
-                  <input
-                    id="hvc-url"
-                    value={draft.vcardUrl}
-                    onChange={(e) => onChange({ ...draft, vcardUrl: e.target.value })}
-                  />
+                <div className="group-header">
+                  <span className="sub-label">Public Phone Numbers</span>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        vcardPhones: [
+                          ...draft.vcardPhones,
+                          { type: getNextDefaultPhoneType(draft.vcardPhones), number: '' },
+                        ],
+                      })
+                    }
+                  >
+                    <Plus size={13} /> Add Phone
+                  </button>
                 </div>
+                {draft.vcardPhones.map((phoneEntry, idx) => (
+                  <div key={idx} className="phone-edit-row">
+                    <select
+                      aria-label={`Public phone ${idx + 1} type`}
+                      value={phoneEntry.type}
+                      onChange={(e) => {
+                        const next = draft.vcardPhones.map((p, i) =>
+                          i === idx ? { ...p, type: e.target.value as VCardPhoneType } : p,
+                        );
+                        onChange({ ...draft, vcardPhones: next });
+                      }}
+                    >
+                      {VCARD_PHONE_TYPES.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      id={idx === 0 ? 'hvc-phone' : `hvc-phone-${idx}`}
+                      type="tel"
+                      aria-label={`Public phone ${idx + 1} number`}
+                      placeholder="+1-555-0100"
+                      value={phoneEntry.number}
+                      onChange={(e) => {
+                        const next = draft.vcardPhones.map((p, i) =>
+                          i === idx ? { ...p, number: e.target.value } : p,
+                        );
+                        onChange({ ...draft, vcardPhones: next });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Remove public phone ${idx + 1}`}
+                      onClick={() =>
+                        onChange({
+                          ...draft,
+                          vcardPhones: draft.vcardPhones.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 

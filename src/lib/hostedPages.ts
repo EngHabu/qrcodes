@@ -1,11 +1,20 @@
-import { encodeVCard } from './encoders';
+import { encodeVCard, normalizeVCardPhones } from './encoders';
 import type {
   HostedPageData,
   HostedRecord,
   HostedRecordKind,
   HostedRedirectData,
   VCardPayload,
+  VCardPhoneType,
 } from './types';
+
+const PHONE_TYPE_LABELS: Record<VCardPhoneType, string> = {
+  CELL: 'Mobile',
+  WORK: 'Work Phone',
+  HOME: 'Home Phone',
+  FAX: 'Fax',
+  OTHER: 'Phone',
+};
 
 export const REPO_OWNER = 'EngHabu';
 export const REPO_NAME = 'qrcodes';
@@ -240,13 +249,21 @@ export function generateHostedPageHtml(data: HostedPageData): string {
 
   let vcardDownloadHtml = '';
   let vcardDetailsHtml = '';
+  let normalizedVCardMeta: Partial<VCardPayload> | undefined;
   if (data.pageType === 'vcard' && data.vcard) {
+    const phones = normalizeVCardPhones(data.vcard)
+      .map((entry) => ({
+        type: entry.type,
+        number: entry.number.trim().replace(/[\r\n]+/g, ''),
+      }))
+      .filter((entry) => entry.number.length > 0);
+
     const fullVCard: VCardPayload = {
       firstName: data.vcard.firstName ?? '',
       lastName: data.vcard.lastName ?? '',
       organization: data.vcard.organization ?? '',
       title: data.vcard.title ?? '',
-      phone: data.vcard.phone ?? '',
+      phones,
       email: data.vcard.email ?? '',
       url: data.vcard.url ?? '',
       street: data.vcard.street ?? '',
@@ -265,6 +282,13 @@ export function generateHostedPageHtml(data: HostedPageData): string {
       fullVCard.url = urlCheck.normalized!;
     }
 
+    normalizedVCardMeta = {
+      ...data.vcard,
+      phones,
+      url: fullVCard.url,
+    };
+    delete normalizedVCardMeta.phone;
+
     const vcfString = encodeVCard(fullVCard);
     const vcfHref = `data:text/vcard;charset=utf-8,${encodeURIComponent(vcfString)}`;
     const filename = `${data.slug}.vcf`;
@@ -276,11 +300,12 @@ export function generateHostedPageHtml(data: HostedPageData): string {
     if (fullVCard.title.trim()) {
       rows.push(`<div><dt>Role</dt><dd>${escapeHtml(fullVCard.title.trim())}</dd></div>`);
     }
-    if (fullVCard.phone.trim()) {
-      const cleanTel = fullVCard.phone.trim().replace(/[\s()-]+/g, '');
+    for (const phoneEntry of fullVCard.phones) {
+      const cleanTel = phoneEntry.number.replace(/[\s()-]+/g, '');
+      const label = PHONE_TYPE_LABELS[phoneEntry.type] ?? 'Phone';
       rows.push(
-        `<div><dt>Phone</dt><dd><a href="${escapeHtml(`tel:${cleanTel}`)}">${escapeHtml(
-          fullVCard.phone.trim(),
+        `<div><dt>${escapeHtml(label)}</dt><dd><a href="${escapeHtml(`tel:${cleanTel}`)}">${escapeHtml(
+          phoneEntry.number,
         )}</a></dd></div>`,
       );
     }
@@ -336,7 +361,7 @@ export function generateHostedPageHtml(data: HostedPageData): string {
     subtitle: data.subtitle.trim(),
     body: data.body.trim(),
     links: sanitizedLinks,
-    vcard: data.pageType === 'vcard' ? data.vcard : undefined,
+    vcard: data.pageType === 'vcard' ? normalizedVCardMeta : undefined,
     updatedAt: data.updatedAt || new Date().toISOString(),
   };
   const safeJson = serializeSafeJsonForScriptTag(metaPayload);

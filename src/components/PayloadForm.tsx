@@ -7,9 +7,12 @@ import {
   MapPin,
   MessageSquare,
   Phone,
+  Plus,
+  Trash2,
   Wifi,
 } from 'lucide-react';
-import type { QrContentType, QrPayloadState, WifiEncryption } from '../lib/types';
+import { getNextDefaultPhoneType, VCARD_PHONE_TYPES } from '../lib/encoders';
+import type { QrContentType, QrPayloadState, VCardPhoneType, WifiEncryption } from '../lib/types';
 
 interface PayloadFormProps {
   value: QrPayloadState;
@@ -124,16 +127,75 @@ export function PayloadForm({ value, onChange, encodedPreview }: PayloadFormProp
                 />
               </div>
             </div>
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="vc-phone">Phone</label>
-                <input
-                  id="vc-phone"
-                  type="tel"
-                  value={value.vcard.phone}
-                  onChange={(e) => update('vcard', { phone: e.target.value })}
-                />
+            <div className="sub-card">
+              <div className="group-header">
+                <span className="sub-label">Phone Numbers</span>
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() =>
+                    update('vcard', {
+                      phones: [
+                        ...value.vcard.phones,
+                        { type: getNextDefaultPhoneType(value.vcard.phones), number: '' },
+                      ],
+                    })
+                  }
+                >
+                  <Plus size={13} /> Add Phone
+                </button>
               </div>
+              {value.vcard.phones.length === 0 ? (
+                <p className="hint-text">No phone numbers added yet.</p>
+              ) : (
+                value.vcard.phones.map((phoneEntry, idx) => (
+                  <div key={idx} className="phone-edit-row">
+                    <select
+                      aria-label={`Phone ${idx + 1} type`}
+                      value={phoneEntry.type}
+                      onChange={(e) => {
+                        const next = value.vcard.phones.map((p, i) =>
+                          i === idx ? { ...p, type: e.target.value as VCardPhoneType } : p,
+                        );
+                        update('vcard', { phones: next });
+                      }}
+                    >
+                      {VCARD_PHONE_TYPES.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      id={idx === 0 ? 'vc-phone' : `vc-phone-${idx}`}
+                      type="tel"
+                      aria-label={`Phone ${idx + 1} number`}
+                      placeholder="+1-555-0100"
+                      value={phoneEntry.number}
+                      onChange={(e) => {
+                        const next = value.vcard.phones.map((p, i) =>
+                          i === idx ? { ...p, number: e.target.value } : p,
+                        );
+                        update('vcard', { phones: next });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Remove phone ${idx + 1}`}
+                      onClick={() =>
+                        update('vcard', {
+                          phones: value.vcard.phones.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="field-row">
               <div className="field">
                 <label htmlFor="vc-email">Email</label>
                 <input
@@ -143,15 +205,15 @@ export function PayloadForm({ value, onChange, encodedPreview }: PayloadFormProp
                   onChange={(e) => update('vcard', { email: e.target.value })}
                 />
               </div>
-            </div>
-            <div className="field">
-              <label htmlFor="vc-url">Website</label>
-              <input
-                id="vc-url"
-                type="url"
-                value={value.vcard.url}
-                onChange={(e) => update('vcard', { url: e.target.value })}
-              />
+              <div className="field">
+                <label htmlFor="vc-url">Website</label>
+                <input
+                  id="vc-url"
+                  type="url"
+                  value={value.vcard.url}
+                  onChange={(e) => update('vcard', { url: e.target.value })}
+                />
+              </div>
             </div>
             <div className="field">
               <label htmlFor="vc-street">Street Address</label>

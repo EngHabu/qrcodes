@@ -4,15 +4,20 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FolderOpen,
   KeyRound,
   Lock,
+  LogOut,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Send,
   ShieldCheck,
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getNextDefaultEmailType,
   getNextDefaultPhoneType,
@@ -21,7 +26,14 @@ import {
   VCARD_EMAIL_TYPES,
   VCARD_PHONE_TYPES,
 } from '../lib/encoders';
-import { listHostedSlugs } from '../lib/githubApi';
+import {
+  clearStoredPat,
+  fetchHostedSlug,
+  listHostedSlugs,
+  loadStoredPat,
+  publishHostedFile,
+  saveStoredPat,
+} from '../lib/githubApi';
 import {
   buildEncryptedPublicUrl,
   decryptHostedRecord,
@@ -39,12 +51,15 @@ import {
   getHostedPublicUrl,
   getHostedRepoPath,
   normalizeSlug,
+  parseHostedQrUrl,
   REPO_NAME,
   REPO_OWNER,
   sanitizeHostedRecord,
   sanitizeSlugInput,
   validateHttpUrl,
+  validateSafeLinkUrl,
   validateSlug,
+  type ParsedHostedTarget,
 } from '../lib/hostedPages';
 import type {
   HostedLinkItem,
@@ -89,7 +104,7 @@ export interface HostedDraftState {
 export function createDefaultHostedDraft(): HostedDraftState {
   return {
     kind: 'page',
-    slug: 'luggage-tag',
+    slug: 'my-tag',
     encrypted: true,
     encryptionKey: generateEncryptionKey(),
     redirectTarget: 'https://github.com/EngHabu/qrcodes',
@@ -127,6 +142,13 @@ export function buildHostedRecordFromDraft(draft: HostedDraftState): HostedRecor
     return rec;
   }
 
+  // Normalize bare domains in vCard website only if user omitted scheme (still validated strictly!)
+  const rawWebsite = draft.vcardUrl.trim();
+  const normalizedWebsite =
+    rawWebsite && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawWebsite) && !rawWebsite.startsWith('//')
+      ? `https://${rawWebsite}`
+      : rawWebsite;
+
   const rec: HostedPageData = {
     kind: 'page',
     slug: draft.slug,
@@ -144,7 +166,7 @@ export function buildHostedRecordFromDraft(draft: HostedDraftState): HostedRecor
             title: draft.vcardTitle,
             phones: draft.vcardPhones,
             emails: draft.vcardEmails,
-            url: draft.vcardUrl,
+            url: normalizedWebsite,
             street: draft.vcardStreet,
             city: draft.vcardCity,
             state: draft.vcardState,
@@ -158,23 +180,274 @@ export function buildHostedRecordFromDraft(draft: HostedDraftState): HostedRecor
   return rec;
 }
 
+function recordToDraft(
+  baseDraft: HostedDraftState,
+  record: HostedRecord,
+  encrypted: boolean,
+  key?: string,
+): HostedDraftState {
+  if (record.kind === 'redirect') {
+    return {
+      ...baseDraft,
+      kind: 'redirect',
+      slug: record.slug,
+      encrypted,
+      encryptionKey: key ?? baseDraft.encryptionKey,
+      redirectTarget: record.targetUrl,
+      redirectTitle: record.title,
+    };
+  }
+  const loadedPhones = normalizeVCardPhones(record.vcard);
+  const loadedEmails = normalizeVCardEmails(record.vcard);
+  return {
+    ...baseDraft,
+    kind: 'page',
+    slug: record.slug,
+    encrypted,
+    encryptionKey: key ?? baseDraft.encryptionKey,
+    pageType: record.pageType,
+    pageTitle: record.title,
+    pageSubtitle: record.subtitle,
+    pageBody: record.body,
+    links: record.links,
+    vcardFirst: record.vcard?.firstName ?? '',
+    vcardLast: record.vcard?.lastName ?? '',
+    vcardOrg: record.vcard?.organization ?? '',
+    vcardTitle: record.vcard?.title ?? '',
+    vcardPhones: loadedPhones,
+    vcardEmails: loadedEmails,
+    vcardUrl: record.vcard?.url ?? '',
+    vcardStreet: record.vcard?.street ?? '',
+    vcardCity: record.vcard?.city ?? '',
+    vcardState: record.vcard?.state ?? '',
+    vcardZip: record.vcard?.zip ?? '',
+    vcardCountry: record.vcard?.country ?? '',
+    vcardNote: record.vcard?.note ?? '',
+  };
+}
+
+interface EditingContext {
+  kind: HostedRecordKind;
+  slug: string;
+  encrypted: boolean;
+  originalKey: string;
+  originalSnapshot: HostedDraftState;
+}
+
 interface HostedPanelProps {
   draft: HostedDraftState;
   onChange: (next: HostedDraftState) => void;
+  initialEditTarget?: ParsedHostedTarget | null;
+  onClearInitialEditTarget?: () => void;
+  onEditingPathChange?: (path: string | null) => void;
 }
 
-export function HostedPanel({ draft, onChange }: HostedPanelProps) {
-  const [generatedHtml, setGeneratedHtml] = useState('');
-  const [generationError, setGenerationError] = useState<string | null>(null);
-  const [copiedHtml, setCopiedHtml] = useState(false);
-  const [copiedKey, setCopiedKey] = useState(false);
+export function HostedPanel({
+  draft,
+  onChange,
+  initialEditTarget,
+  onClearInitialEditTarget,
+  onEditingPathChange,
+}: HostedPanelProps) {
+  const [workflowTab, setWorkflowTab] = useState<'create' | 'edit'>(
+    initialEditTarget ? 'edit' : 'create',
+  );
+  const [editingCtx, setEditingCtx] = useState<EditingContext | null>(null);
+  const [confirmRotateKey, setConfirmRotateKey] = useState(false);
 
+  // Quick-open by pasting a QR URL
+  const [quickUrlInput, setQuickUrlInput] = useState('');
+  const [quickOpenBusy, setQuickOpenBusy] = useState(false);
+  const [quickOpenStatus, setQuickOpenStatus] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Existing slugs list (auto-loaded on mount)
   const [existingSlugs, setExistingSlugs] = useState<HostedRepoFile[]>([]);
   const [loadingSlugs, setLoadingSlugs] = useState(false);
   const [slugListError, setSlugListError] = useState<string | null>(null);
   const [unlockTarget, setUnlockTarget] = useState<HostedRepoFile | null>(null);
   const [unlockKeyInput, setUnlockKeyInput] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [unlockBusy, setUnlockBusy] = useState(false);
+
+  // Debounced HTML generation
+  const [generatedHtml, setGeneratedHtml] = useState('');
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const [copiedHtml, setCopiedHtml] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedQrUrl, setCopiedQrUrl] = useState(false);
+  const [guidedEditCopied, setGuidedEditCopied] = useState(false);
+
+  // Optional 1-click GitHub PAT direct save
+  const [token, setToken] = useState('');
+  const [persistLocal, setPersistLocal] = useState(false);
+  const [showPatBox, setShowPatBox] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [publishStatus, setPublishStatus] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    commitUrl?: string;
+    publicUrl?: string;
+  } | null>(null);
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const editorFormRef = useRef<HTMLDivElement | null>(null);
+
+  // Load stored PAT once on mount
+  useEffect(() => {
+    const stored = loadStoredPat();
+    if (stored.token) {
+      setToken(stored.token);
+      setPersistLocal(stored.persistLocal);
+      setShowPatBox(true);
+    }
+  }, []);
+
+  // Notify parent when editing an existing slug so the live preview header shows it
+  useEffect(() => {
+    if (!onEditingPathChange) return;
+    if (editingCtx && editingCtx.kind === draft.kind && editingCtx.slug === draft.slug) {
+      onEditingPathChange(`${editingCtx.kind === 'redirect' ? 'r' : 'p'}/${editingCtx.slug}`);
+    } else {
+      onEditingPathChange(null);
+    }
+  }, [editingCtx, draft.kind, draft.slug, onEditingPathChange]);
+
+  const refreshSlugList = useCallback(async (patOverride?: string) => {
+    setLoadingSlugs(true);
+    setSlugListError(null);
+    try {
+      const items = await listHostedSlugs(patOverride ?? (token || undefined));
+      setExistingSlugs(items);
+    } catch (err) {
+      setSlugListError(err instanceof Error ? err.message : 'Failed to list hosted slugs.');
+    } finally {
+      setLoadingSlugs(false);
+    }
+  }, [token]);
+
+  // Auto-load existing slugs on mount so collision detection & Edit tab work immediately
+  const didAutoLoadRef = useRef(false);
+  useEffect(() => {
+    if (didAutoLoadRef.current) return;
+    didAutoLoadRef.current = true;
+    void refreshSlugList();
+  }, [refreshSlugList]);
+
+  const enterEditModeWithRecord = useCallback(
+    (record: HostedRecord, encrypted: boolean, key?: string) => {
+      const nextDraft = recordToDraft(draftRef.current, record, encrypted, key);
+      onChange(nextDraft);
+      setEditingCtx({
+        kind: nextDraft.kind,
+        slug: nextDraft.slug,
+        encrypted,
+        originalKey: key ?? '',
+        originalSnapshot: nextDraft,
+      });
+      setConfirmRotateKey(false);
+      setPublishStatus(null);
+      setGuidedEditCopied(false);
+      setUnlockTarget(null);
+      setUnlockKeyInput('');
+      setUnlockError(null);
+      setQuickOpenStatus({
+        type: 'success',
+        message: `Loaded ${nextDraft.kind === 'redirect' ? '/r/' : '/p/'}${nextDraft.slug} — edit any field below and save.`,
+      });
+      setTimeout(() => {
+        editorFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    },
+    [onChange],
+  );
+
+  const openAndUnlockTarget = useCallback(
+    async (target: ParsedHostedTarget) => {
+      setQuickOpenBusy(true);
+      setQuickOpenStatus(null);
+      setUnlockError(null);
+      try {
+        const fetched = await fetchHostedSlug(target.kind, target.slug, token || undefined);
+        if (!fetched) {
+          setQuickOpenStatus({
+            type: 'error',
+            message: `No hosted page found at public/${target.kind === 'redirect' ? 'r' : 'p'}/${target.slug}/index.html.`,
+          });
+          return;
+        }
+
+        // Ensure it appears in existingSlugs so Save knows it already exists
+        setExistingSlugs((prev) =>
+          prev.some((s) => s.kind === fetched.kind && s.slug === fetched.slug)
+            ? prev.map((s) => (s.kind === fetched.kind && s.slug === fetched.slug ? fetched : s))
+            : [...prev, fetched].sort((a, b) => a.slug.localeCompare(b.slug)),
+        );
+
+        if (fetched.encrypted && fetched.envelope) {
+          if (target.key && isValidEncryptionKey(target.key)) {
+            try {
+              const decrypted = await decryptHostedRecord(fetched.envelope, target.key);
+              enterEditModeWithRecord(decrypted, true, target.key);
+              return;
+            } catch {
+              setUnlockTarget(fetched);
+              setUnlockKeyInput(target.key);
+              setUnlockError('Key from URL failed to decrypt — check that the full #key was copied.');
+              return;
+            }
+          }
+          // Found encrypted file, prompt for key
+          setUnlockTarget(fetched);
+          setUnlockKeyInput(target.key ?? '');
+          setQuickOpenStatus({
+            type: 'error',
+            message: `Found encrypted slug "${fetched.slug}". Paste its 22-character #key below to unlock.`,
+          });
+          return;
+        }
+
+        if (fetched.record) {
+          enterEditModeWithRecord(fetched.record, false);
+          return;
+        }
+
+        setQuickOpenStatus({
+          type: 'error',
+          message: `Found "${fetched.slug}", but could not read its metadata block.`,
+        });
+      } catch (err) {
+        setQuickOpenStatus({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Failed to fetch hosted slug from GitHub.',
+        });
+      } finally {
+        setQuickOpenBusy(false);
+      }
+    },
+    [token, enterEditModeWithRecord],
+  );
+
+  // Handle `?edit=p/<slug>#<key>` deep link from hosted page footer
+  const handledInitialRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialEditTarget) return;
+    const sig = `${initialEditTarget.kind}/${initialEditTarget.slug}#${initialEditTarget.key ?? ''}`;
+    if (handledInitialRef.current === sig) return;
+    handledInitialRef.current = sig;
+    setWorkflowTab('edit');
+    setQuickUrlInput(
+      initialEditTarget.key
+        ? `${getHostedPublicUrl(initialEditTarget.kind, initialEditTarget.slug)}#${initialEditTarget.key}`
+        : getHostedPublicUrl(initialEditTarget.kind, initialEditTarget.slug),
+    );
+    void openAndUnlockTarget(initialEditTarget);
+    onClearInitialEditTarget?.();
+  }, [initialEditTarget, openAndUnlockTarget, onClearInitialEditTarget]);
 
   const slugValidation = validateSlug(draft.slug);
   const redirectValidation =
@@ -188,125 +461,115 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
       ? buildEncryptedPublicUrl(basePublicUrl, draft.encryptionKey)
       : basePublicUrl;
 
+  const matchingExistingSlug = useMemo(
+    () => existingSlugs.find((s) => s.kind === draft.kind && s.slug === draft.slug) ?? null,
+    [existingSlugs, draft.kind, draft.slug],
+  );
+
+  const isEditingLoadedSlug = Boolean(
+    editingCtx && editingCtx.kind === draft.kind && editingCtx.slug === draft.slug,
+  );
+  const isUpdatingExisting = Boolean(matchingExistingSlug || isEditingLoadedSlug);
+  const hasUnsavedEdits = useMemo(() => {
+    if (!isEditingLoadedSlug || !editingCtx) return false;
+    return JSON.stringify(draft) !== JSON.stringify(editingCtx.originalSnapshot);
+  }, [isEditingLoadedSlug, editingCtx, draft]);
+
+  const buildFreshHtml = useCallback(async (sourceDraft: HostedDraftState): Promise<string> => {
+    const slugCheck = validateSlug(sourceDraft.slug);
+    if (!slugCheck.valid) {
+      throw new Error(slugCheck.error ?? 'Invalid slug.');
+    }
+    if (sourceDraft.encrypted && !isValidEncryptionKey(sourceDraft.encryptionKey)) {
+      throw new Error('Enter or generate a valid 22-character encryption key.');
+    }
+    const rawRecord = buildHostedRecordFromDraft(sourceDraft);
+    const sanitized = sanitizeHostedRecord(rawRecord);
+
+    if (sourceDraft.encrypted) {
+      const envelope = await encryptHostedRecord(sanitized, sourceDraft.encryptionKey);
+      return generateEncryptedHostedHtml(envelope);
+    }
+    if (sanitized.kind === 'redirect') {
+      return generateRedirectHtml(sanitized);
+    }
+    return generateHostedPageHtml(sanitized);
+  }, []);
+
+  // Debounced background HTML build so typing stays instant (0ms jank)
   useEffect(() => {
     let cancelled = false;
-
-    async function buildHtml() {
-      if (!slugValidation.valid) {
-        setGeneratedHtml('');
-        setGenerationError(slugValidation.error ?? 'Invalid slug.');
-        return;
-      }
-      if (draft.encrypted && !isValidEncryptionKey(draft.encryptionKey)) {
-        setGeneratedHtml('');
-        setGenerationError('Enter or generate a valid 22-character encryption key.');
-        return;
-      }
-      try {
-        const rawRecord = buildHostedRecordFromDraft(draft);
-        const sanitized = sanitizeHostedRecord(rawRecord);
-
-        let html: string;
-        if (draft.encrypted) {
-          const envelope = await encryptHostedRecord(sanitized, draft.encryptionKey);
-          html = generateEncryptedHostedHtml(envelope);
-        } else if (sanitized.kind === 'redirect') {
-          html = generateRedirectHtml(sanitized);
-        } else {
-          html = generateHostedPageHtml(sanitized);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const html = await buildFreshHtml(draft);
+          if (!cancelled) {
+            setGeneratedHtml(html);
+            setGenerationError(null);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setGeneratedHtml('');
+            setGenerationError(
+              err instanceof Error ? err.message : 'Invalid hosted page configuration.',
+            );
+          }
         }
+      })();
+    }, 160);
 
-        if (!cancelled) {
-          setGeneratedHtml(html);
-          setGenerationError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setGeneratedHtml('');
-          setGenerationError(
-            err instanceof Error ? err.message : 'Invalid hosted page configuration.',
-          );
-        }
-      }
-    }
-
-    void buildHtml();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [draft, slugValidation.valid, slugValidation.error]);
+  }, [draft, buildFreshHtml]);
 
-  const applyRecordToDraft = (record: HostedRecord, encrypted: boolean, key?: string) => {
-    if (record.kind === 'redirect') {
-      onChange({
-        ...draft,
-        kind: 'redirect',
-        slug: record.slug,
-        encrypted,
-        encryptionKey: key ?? draft.encryptionKey,
-        redirectTarget: record.targetUrl,
-        redirectTitle: record.title,
+  const handleQuickOpenSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseHostedQrUrl(quickUrlInput);
+    if (!parsed) {
+      setQuickOpenStatus({
+        type: 'error',
+        message:
+          'Paste a full hosted QR URL (e.g. https://enghabu.github.io/qrcodes/p/luggage-tag/#<key>) or shorthand like p/luggage-tag.',
       });
-    } else {
-      const loadedPhones = normalizeVCardPhones(record.vcard);
-      const loadedEmails = normalizeVCardEmails(record.vcard);
-      onChange({
-        ...draft,
-        kind: 'page',
-        slug: record.slug,
-        encrypted,
-        encryptionKey: key ?? draft.encryptionKey,
-        pageType: record.pageType,
-        pageTitle: record.title,
-        pageSubtitle: record.subtitle,
-        pageBody: record.body,
-        links: record.links,
-        vcardFirst: record.vcard?.firstName ?? '',
-        vcardLast: record.vcard?.lastName ?? '',
-        vcardOrg: record.vcard?.organization ?? '',
-        vcardTitle: record.vcard?.title ?? '',
-        vcardPhones: loadedPhones.length > 0 ? loadedPhones : [{ type: 'CELL', number: '' }],
-        vcardEmails: loadedEmails.length > 0 ? loadedEmails : [{ type: 'HOME', address: '' }],
-        vcardUrl: record.vcard?.url ?? '',
-        vcardStreet: record.vcard?.street ?? '',
-        vcardCity: record.vcard?.city ?? '',
-        vcardState: record.vcard?.state ?? '',
-        vcardZip: record.vcard?.zip ?? '',
-        vcardCountry: record.vcard?.country ?? '',
-        vcardNote: record.vcard?.note ?? '',
-      });
+      return;
     }
+    void openAndUnlockTarget(parsed);
   };
 
-  const handleLoadSlugs = async () => {
-    setLoadingSlugs(true);
-    setSlugListError(null);
-    try {
-      const items = await listHostedSlugs();
-      setExistingSlugs(items);
-    } catch (err) {
-      setSlugListError(err instanceof Error ? err.message : 'Failed to list hosted slugs.');
-    } finally {
-      setLoadingSlugs(false);
-    }
-  };
-
-  const handleSelectExisting = (item: HostedRepoFile) => {
+  const handleSelectExisting = async (item: HostedRepoFile) => {
     setUnlockError(null);
-    if (item.encrypted && item.envelope) {
-      setUnlockTarget(item);
+    setQuickOpenStatus(null);
+    // Ensure we have fresh file content (in case initial list fell back to dir entry)
+    let hydrated = item;
+    if (!item.encrypted && !item.record) {
+      setUnlockBusy(true);
+      try {
+        const fetched = await fetchHostedSlug(item.kind, item.slug, token || undefined);
+        if (fetched) hydrated = fetched;
+      } catch (err) {
+        setUnlockError(err instanceof Error ? err.message : 'Failed to load slug from GitHub.');
+        setUnlockBusy(false);
+        return;
+      }
+      setUnlockBusy(false);
+    }
+
+    if (hydrated.encrypted && hydrated.envelope) {
+      setUnlockTarget(hydrated);
       setUnlockKeyInput('');
       return;
     }
-    setUnlockTarget(null);
-    if (item.record) {
-      applyRecordToDraft(item.record, false);
+    if (hydrated.record) {
+      enterEditModeWithRecord(hydrated.record, false);
     } else {
-      onChange({ ...draft, kind: item.kind, slug: item.slug });
+      setUnlockError(`Could not parse metadata for "${hydrated.slug}".`);
     }
   };
 
-  const handleDecryptExisting = async () => {
+  const handleDecryptExisting = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!unlockTarget?.envelope) return;
     setUnlockError(null);
     const key = extractEncryptionKey(unlockKeyInput);
@@ -314,13 +577,87 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
       setUnlockError('Paste the 22-character key or the full QR URL containing #<key>.');
       return;
     }
+    setUnlockBusy(true);
     try {
       const decrypted = await decryptHostedRecord(unlockTarget.envelope, key);
-      applyRecordToDraft(decrypted, true, key);
-      setUnlockTarget(null);
-      setUnlockKeyInput('');
+      enterEditModeWithRecord(decrypted, true, key);
     } catch {
       setUnlockError('Decryption failed — double-check that the key matches this slug.');
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  const handleStartNewPage = () => {
+    setEditingCtx(null);
+    setConfirmRotateKey(false);
+    setPublishStatus(null);
+    setGuidedEditCopied(false);
+    setQuickOpenStatus(null);
+    setWorkflowTab('create');
+    onChange(createDefaultHostedDraft());
+  };
+
+  const handleRevertEdits = () => {
+    if (!editingCtx) return;
+    onChange(editingCtx.originalSnapshot);
+    setConfirmRotateKey(false);
+    setPublishStatus(null);
+    setGuidedEditCopied(false);
+  };
+
+  const handleTokenChange = (nextToken: string) => {
+    setToken(nextToken);
+    saveStoredPat(nextToken, persistLocal);
+  };
+
+  const handlePersistChange = (checked: boolean) => {
+    setPersistLocal(checked);
+    saveStoredPat(token, checked);
+  };
+
+  const handleLogout = () => {
+    setToken('');
+    setPersistLocal(false);
+    clearStoredPat();
+    setPublishStatus(null);
+  };
+
+  const handleDirectPublish = async () => {
+    setPublishing(true);
+    setPublishStatus(null);
+    try {
+      const freshHtml = await buildFreshHtml(draft);
+      setGeneratedHtml(freshHtml);
+      setGenerationError(null);
+      const result = await publishHostedFile({
+        token,
+        kind: draft.kind,
+        slug: draft.slug,
+        htmlContent: freshHtml,
+      });
+      setPublishStatus({
+        type: 'success',
+        message: `${result.updated ? 'Updated' : 'Published'} ${result.repoPath} directly to GitHub. GitHub Pages will deploy automatically in ~30–60s.`,
+        commitUrl: result.commitUrl,
+        publicUrl: draft.encrypted ? effectivePublicUrl : result.publicUrl,
+      });
+      // Update editing snapshot so unsaved indicator clears & slug is known as existing
+      setEditingCtx({
+        kind: draft.kind,
+        slug: draft.slug,
+        encrypted: draft.encrypted,
+        originalKey: draft.encrypted ? draft.encryptionKey : '',
+        originalSnapshot: draft,
+      });
+      void refreshSlugList(token);
+    } catch (err) {
+      setPublishStatus({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'GitHub publish failed.',
+      });
+    } finally {
+      setPublishing(false);
     }
   };
 
@@ -334,10 +671,22 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
     }
   };
 
-  const handleCopyHtml = async () => {
-    if (!generatedHtml) return;
+  const handleCopyQrUrl = async () => {
+    if (!effectivePublicUrl) return;
     try {
-      await navigator.clipboard.writeText(generatedHtml);
+      await navigator.clipboard.writeText(effectivePublicUrl);
+      setCopiedQrUrl(true);
+      setTimeout(() => setCopiedQrUrl(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyHtml = async () => {
+    try {
+      const freshHtml = await buildFreshHtml(draft);
+      setGeneratedHtml(freshHtml);
+      await navigator.clipboard.writeText(freshHtml);
       setCopiedHtml(true);
       setTimeout(() => setCopiedHtml(false), 1800);
     } catch {
@@ -345,32 +694,243 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
     }
   };
 
-  const handleDownloadHtml = () => {
-    if (!generatedHtml) return;
-    const blob = new Blob([generatedHtml], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${draft.slug}-index.html`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const handleGuidedUpdateOnGitHub = async () => {
+    if (!repoPath) return;
+    try {
+      const freshHtml = await buildFreshHtml(draft);
+      setGeneratedHtml(freshHtml);
+      await navigator.clipboard.writeText(freshHtml);
+      setGuidedEditCopied(true);
+    } catch {
+      setGuidedEditCopied(false);
+    }
+    window.open(buildGitHubEditFileUrl(repoPath), '_blank', 'noopener,noreferrer');
   };
 
-  const isExistingSlug = existingSlugs.some(
-    (s) => s.kind === draft.kind && s.slug === draft.slug,
-  );
+  const handleDownloadHtml = async () => {
+    try {
+      const freshHtml = await buildFreshHtml(draft);
+      setGeneratedHtml(freshHtml);
+      const blob = new Blob([freshHtml], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${draft.slug}-index.html`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      // Validation error already shown
+    }
+  };
+
   const githubNewFileUrl =
-    generatedHtml && repoPath
+    generatedHtml && repoPath && !isUpdatingExisting
       ? buildGitHubNewFileUrl(
           repoPath,
           generatedHtml,
           `Add ${draft.encrypted ? 'encrypted ' : ''}hosted QR ${draft.kind}: ${draft.slug}`,
         )
       : '';
-  const githubEditFileUrl = repoPath ? buildGitHubEditFileUrl(repoPath) : '';
+
+  // Inline link validation helper (only flags links where user started typing a non-empty invalid URL)
+  const getLinkError = (link: HostedLinkItem): string | null => {
+    if (!link.url.trim() && !link.label.trim()) return null;
+    if (!link.url.trim()) return 'Add a URL (https://, http://, mailto:, or tel:)';
+    const check = validateSafeLinkUrl(link.url);
+    return check.valid ? null : (check.error ?? 'Invalid link URL');
+  };
 
   return (
     <div className="panel-section">
+      {/* Top Workflow Switcher: Create New vs Edit Existing */}
+      <div className="segmented-2" role="tablist" aria-label="Hosted page workflow">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workflowTab === 'create'}
+          className={workflowTab === 'create' ? 'active' : ''}
+          onClick={() => setWorkflowTab('create')}
+        >
+          <Plus size={14} style={{ verticalAlign: '-2px', marginRight: '4px' }} />
+          Create New
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workflowTab === 'edit'}
+          className={workflowTab === 'edit' ? 'active' : ''}
+          onClick={() => setWorkflowTab('edit')}
+        >
+          <FolderOpen size={14} style={{ verticalAlign: '-2px', marginRight: '4px' }} />
+          Edit Existing{existingSlugs.length > 0 ? ` (${existingSlugs.length})` : ''}
+        </button>
+      </div>
+
+      {/* Edit Existing Panel (Front & Center!) */}
+      {workflowTab === 'edit' && (
+        <div className="control-group">
+          <div className="sub-card">
+            <span className="sub-label">
+              <Unlock size={12} /> Quick Open by QR URL
+            </span>
+            <p className="hint-text">
+              Paste your saved QR URL (including <code>#key</code>) to load &amp; unlock in one
+              step.
+            </p>
+            <form className="quick-open-row" onSubmit={handleQuickOpenSubmit}>
+              <input
+                id="quick-open-url"
+                aria-label="Hosted QR URL to edit"
+                placeholder="https://enghabu.github.io/qrcodes/p/luggage-tag/#<key>"
+                value={quickUrlInput}
+                onChange={(e) => setQuickUrlInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={quickOpenBusy || !quickUrlInput.trim()}
+              >
+                {quickOpenBusy ? 'Opening…' : 'Open & Unlock'}
+              </button>
+            </form>
+            {quickOpenStatus && (
+              <p className={quickOpenStatus.type === 'error' ? 'error-text' : 'success-text'}>
+                {quickOpenStatus.message}
+              </p>
+            )}
+          </div>
+
+          <div className="group-header">
+            <h3>Hosted Slugs in {REPO_OWNER}/{REPO_NAME}</h3>
+            <button
+              type="button"
+              className="btn-ghost-xs"
+              disabled={loadingSlugs}
+              onClick={() => void refreshSlugList()}
+            >
+              <RefreshCw size={13} className={loadingSlugs ? 'spin' : ''} />
+              <span>{loadingSlugs ? 'Refreshing…' : 'Refresh'}</span>
+            </button>
+          </div>
+          {slugListError && <p className="error-text">{slugListError}</p>}
+
+          {existingSlugs.length === 0 ? (
+            <p className="hint-text">
+              {loadingSlugs
+                ? 'Loading existing hosted slugs from GitHub…'
+                : 'No hosted slugs found yet.'}
+            </p>
+          ) : (
+            <ul className="slug-list">
+              {existingSlugs.map((item) => {
+                const isSelectedForUnlock =
+                  unlockTarget?.kind === item.kind && unlockTarget?.slug === item.slug;
+                const isCurrentlyEditing =
+                  isEditingLoadedSlug &&
+                  editingCtx?.kind === item.kind &&
+                  editingCtx?.slug === item.slug;
+
+                return (
+                  <li
+                    key={item.path}
+                    className={`slug-item-wrap ${isCurrentlyEditing ? 'editing-active' : ''}`}
+                  >
+                    <div className="slug-item">
+                      <div>
+                        <span className={`slug-kind ${item.kind}`}>
+                          {item.kind === 'redirect' ? '/r/' : '/p/'}
+                        </span>
+                        <strong>{item.slug}</strong>
+                        {item.encrypted && (
+                          <span className="slug-meta">
+                            {' '}
+                            · <Lock size={11} style={{ verticalAlign: '-1px' }} /> Encrypted
+                          </span>
+                        )}
+                        {item.record?.kind === 'redirect' && (
+                          <span className="slug-meta"> → {item.record.targetUrl}</span>
+                        )}
+                        {item.record?.kind === 'page' && (
+                          <span className="slug-meta"> · {item.record.title}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        disabled={unlockBusy}
+                        onClick={() => void handleSelectExisting(item)}
+                      >
+                        {isCurrentlyEditing
+                          ? 'Editing ✓'
+                          : item.encrypted
+                            ? 'Unlock & Edit'
+                            : 'Edit'}
+                      </button>
+                    </div>
+
+                    {isSelectedForUnlock && (
+                      <form className="inline-unlock-box" onSubmit={handleDecryptExisting}>
+                        <div className="quick-open-row">
+                          <input
+                            type="password"
+                            autoFocus
+                            placeholder={`Paste 22-char key or full URL#key for ${item.slug}`}
+                            value={unlockKeyInput}
+                            onChange={(e) => setUnlockKeyInput(e.target.value)}
+                          />
+                          <button type="submit" className="btn-primary" disabled={unlockBusy}>
+                            {unlockBusy ? 'Unlocking…' : 'Unlock'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            onClick={() => {
+                              setUnlockTarget(null);
+                              setUnlockError(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        {unlockError && <span className="error-text">{unlockError}</span>}
+                      </form>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {/* Active Editing Banner */}
+      {isEditingLoadedSlug && editingCtx && (
+        <div className="editing-banner" role="status">
+          <div className="editing-banner-left">
+            <Pencil size={16} />
+            <div>
+              <strong>
+                Editing {editingCtx.kind === 'redirect' ? '/r/' : '/p/'}
+                {editingCtx.slug}
+              </strong>
+              <span className="editing-banner-sub">
+                {hasUnsavedEdits ? 'Unsaved changes ready to publish' : 'Loaded from repository'}
+              </span>
+            </div>
+          </div>
+          <div className="inline-actions">
+            {hasUnsavedEdits && (
+              <button type="button" className="btn-ghost-xs" onClick={handleRevertEdits}>
+                <RotateCcw size={12} /> Revert
+              </button>
+            )}
+            <button type="button" className="btn-ghost-xs" onClick={handleStartNewPage}>
+              New Page
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Security Status Banner */}
       {draft.encrypted ? (
         <div className="encrypted-banner" role="status">
@@ -378,13 +938,12 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
           <div>
             <strong>End-to-End Encrypted in Repo (AES-128-GCM)</strong>
             <p>
-              Only encrypted ciphertext is committed to{' '}
+              Only ciphertext is committed to{' '}
               <code>
                 {REPO_OWNER}/{REPO_NAME}
               </code>
-              . The decryption key lives <strong>only in the QR code’s #fragment</strong>—never sent
-              to GitHub and unreadable from git history. Save your key below to update this page
-              later without reprinting your tag.
+              . The decryption key stays <strong>only in the QR URL’s #fragment</strong>. Save the
+              full QR URL (or key) to update this page later without reprinting.
             </p>
           </div>
         </div>
@@ -394,42 +953,51 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
           <div>
             <strong>Unencrypted Public Commit Warning</strong>
             <p>
-              Encryption is turned off. Anything committed to{' '}
+              Encryption is off. Anything committed to{' '}
               <code>
                 {REPO_OWNER}/{REPO_NAME}
               </code>{' '}
-              will be <strong>public, readable, and permanent in git history</strong>. Turn
-              encryption back on for contact info, phone numbers, or addresses.
+              is <strong>public, enumerable, and permanent in git history</strong>. Turn encryption
+              on for personal contact info, phone numbers, or addresses.
             </p>
           </div>
         </div>
       )}
 
-      {/* Redirect vs Hosted Page */}
-      <div className="segmented-2">
-        <button
-          type="button"
-          className={draft.kind === 'page' ? 'active' : ''}
-          onClick={() => onChange({ ...draft, kind: 'page' })}
-        >
-          Hosted Page (/p/)
-        </button>
-        <button
-          type="button"
-          className={draft.kind === 'redirect' ? 'active' : ''}
-          onClick={() => onChange({ ...draft, kind: 'redirect' })}
-        >
-          Dynamic Redirect (/r/)
-        </button>
-      </div>
+      {/* Main Editor Form */}
+      <div ref={editorFormRef} className="control-group">
+        {/* Redirect vs Hosted Page */}
+        <div className="segmented-2">
+          <button
+            type="button"
+            className={draft.kind === 'page' ? 'active' : ''}
+            onClick={() => onChange({ ...draft, kind: 'page' })}
+          >
+            Hosted Page (/p/)
+          </button>
+          <button
+            type="button"
+            className={draft.kind === 'redirect' ? 'active' : ''}
+            onClick={() => onChange({ ...draft, kind: 'redirect' })}
+          >
+            Dynamic Redirect (/r/)
+          </button>
+        </div>
 
-      {/* Slug & Encryption Key */}
-      <div className="control-group">
+        {/* Slug */}
         <div className="field">
-          <label htmlFor="host-slug">Short Slug</label>
+          <div className="group-header">
+            <label htmlFor="host-slug">Short Slug</label>
+            {effectivePublicUrl && (
+              <button type="button" className="btn-ghost-xs" onClick={handleCopyQrUrl}>
+                {copiedQrUrl ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedQrUrl ? 'Copied QR URL' : 'Copy Full QR URL'}</span>
+              </button>
+            )}
+          </div>
           <input
             id="host-slug"
-            placeholder="luggage-tag"
+            placeholder="my-tag"
             value={draft.slug}
             onChange={(e) => onChange({ ...draft, slug: sanitizeSlugInput(e.target.value) })}
             onBlur={() => onChange({ ...draft, slug: normalizeSlug(draft.slug) })}
@@ -441,8 +1009,32 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
           ) : (
             <span className="error-text">{slugValidation.error}</span>
           )}
+
+          {/* Collision Warning when in Create New mode and slug already exists */}
+          {matchingExistingSlug && !isEditingLoadedSlug && (
+            <div className="collision-box" role="alert">
+              <span>
+                <code>
+                  {draft.kind === 'redirect' ? '/r/' : '/p/'}
+                  {draft.slug}
+                </code>{' '}
+                already exists in the repo. Pick a new slug or unlock it to edit.
+              </span>
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => {
+                  setWorkflowTab('edit');
+                  void handleSelectExisting(matchingExistingSlug);
+                }}
+              >
+                {matchingExistingSlug.encrypted ? 'Unlock & Edit' : 'Load to Edit'}
+              </button>
+            </div>
+          )}
         </div>
 
+        {/* Encryption Toggle & Key */}
         <label className="checkbox-row">
           <input
             type="checkbox"
@@ -472,16 +1064,47 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
                   {copiedKey ? <Check size={12} /> : <Copy size={12} />}
                   <span>{copiedKey ? 'Copied' : 'Copy Key'}</span>
                 </button>
+                {isEditingLoadedSlug && !confirmRotateKey ? (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => setConfirmRotateKey(true)}
+                  >
+                    <RefreshCw size={12} />
+                    <span>Rotate Key</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => {
+                      onChange({ ...draft, encryptionKey: generateEncryptionKey() });
+                      setConfirmRotateKey(false);
+                    }}
+                  >
+                    <RefreshCw size={12} />
+                    <span>{confirmRotateKey ? 'Confirm New Key' : 'New Key'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {confirmRotateKey && (
+              <div className="collision-box">
+                <span>
+                  Rotating the key will <strong>break already-printed QR codes</strong> for this
+                  slug! Keep the existing key to update in place.
+                </span>
                 <button
                   type="button"
                   className="btn-ghost-xs"
-                  onClick={() => onChange({ ...draft, encryptionKey: generateEncryptionKey() })}
+                  onClick={() => setConfirmRotateKey(false)}
                 >
-                  <RefreshCw size={12} />
-                  <span>New Key</span>
+                  Keep Original
                 </button>
               </div>
-            </div>
+            )}
+
             <input
               id="host-enc-key"
               aria-label="Encryption key"
@@ -495,14 +1118,20 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
               <span className="error-text">
                 Key must be a 22-character base64url key (click “New Key” to generate one).
               </span>
+            ) : isEditingLoadedSlug && draft.encryptionKey === editingCtx?.originalKey ? (
+              <span className="success-text">
+                Keeping original QR key — your printed QR tag will automatically show these
+                updates without reprinting.
+              </span>
             ) : (
               <span className="hint-text">
-                Reusing the same key lets you update this slug on GitHub without reprinting the QR.
+                Save this key (or full QR URL) so you can unlock and update this page later.
               </span>
             )}
           </div>
         )}
 
+        {/* Redirect vs Page Fields */}
         {draft.kind === 'redirect' ? (
           <>
             <div className="field">
@@ -629,52 +1258,56 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
                     <Plus size={13} /> Add Phone
                   </button>
                 </div>
-                {draft.vcardPhones.map((phoneEntry, idx) => (
-                  <div key={idx} className="phone-edit-row">
-                    <select
-                      aria-label={`Hosted phone ${idx + 1} type`}
-                      value={phoneEntry.type}
-                      onChange={(e) => {
-                        const next = draft.vcardPhones.map((p, i) =>
-                          i === idx ? { ...p, type: e.target.value as VCardPhoneType } : p,
-                        );
-                        onChange({ ...draft, vcardPhones: next });
-                      }}
-                    >
-                      {VCARD_PHONE_TYPES.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      id={idx === 0 ? 'hvc-phone' : `hvc-phone-${idx}`}
-                      type="tel"
-                      aria-label={`Hosted phone ${idx + 1} number`}
-                      placeholder="+1-555-0100"
-                      value={phoneEntry.number}
-                      onChange={(e) => {
-                        const next = draft.vcardPhones.map((p, i) =>
-                          i === idx ? { ...p, number: e.target.value } : p,
-                        );
-                        onChange({ ...draft, vcardPhones: next });
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={`Remove hosted phone ${idx + 1}`}
-                      onClick={() =>
-                        onChange({
-                          ...draft,
-                          vcardPhones: draft.vcardPhones.filter((_, i) => i !== idx),
-                        })
-                      }
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))}
+                {draft.vcardPhones.length === 0 ? (
+                  <p className="hint-text">No phone numbers added.</p>
+                ) : (
+                  draft.vcardPhones.map((phoneEntry, idx) => (
+                    <div key={idx} className="phone-edit-row">
+                      <select
+                        aria-label={`Hosted phone ${idx + 1} type`}
+                        value={phoneEntry.type}
+                        onChange={(e) => {
+                          const next = draft.vcardPhones.map((p, i) =>
+                            i === idx ? { ...p, type: e.target.value as VCardPhoneType } : p,
+                          );
+                          onChange({ ...draft, vcardPhones: next });
+                        }}
+                      >
+                        {VCARD_PHONE_TYPES.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        id={idx === 0 ? 'hvc-phone' : `hvc-phone-${idx}`}
+                        type="tel"
+                        aria-label={`Hosted phone ${idx + 1} number`}
+                        placeholder="+1-555-0100"
+                        value={phoneEntry.number}
+                        onChange={(e) => {
+                          const next = draft.vcardPhones.map((p, i) =>
+                            i === idx ? { ...p, number: e.target.value } : p,
+                          );
+                          onChange({ ...draft, vcardPhones: next });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Remove hosted phone ${idx + 1}`}
+                        onClick={() =>
+                          onChange({
+                            ...draft,
+                            vcardPhones: draft.vcardPhones.filter((_, i) => i !== idx),
+                          })
+                        }
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))
+                )}
 
                 {/* Multiple Email Addresses */}
                 <div className="group-header">
@@ -695,52 +1328,56 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
                     <Plus size={13} /> Add Email
                   </button>
                 </div>
-                {draft.vcardEmails.map((emailEntry, idx) => (
-                  <div key={idx} className="phone-edit-row">
-                    <select
-                      aria-label={`Hosted email ${idx + 1} type`}
-                      value={emailEntry.type}
-                      onChange={(e) => {
-                        const next = draft.vcardEmails.map((em, i) =>
-                          i === idx ? { ...em, type: e.target.value as VCardEmailType } : em,
-                        );
-                        onChange({ ...draft, vcardEmails: next });
-                      }}
-                    >
-                      {VCARD_EMAIL_TYPES.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      id={idx === 0 ? 'hvc-email' : `hvc-email-${idx}`}
-                      type="email"
-                      aria-label={`Hosted email ${idx + 1} address`}
-                      placeholder="name@example.com"
-                      value={emailEntry.address}
-                      onChange={(e) => {
-                        const next = draft.vcardEmails.map((em, i) =>
-                          i === idx ? { ...em, address: e.target.value } : em,
-                        );
-                        onChange({ ...draft, vcardEmails: next });
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={`Remove hosted email ${idx + 1}`}
-                      onClick={() =>
-                        onChange({
-                          ...draft,
-                          vcardEmails: draft.vcardEmails.filter((_, i) => i !== idx),
-                        })
-                      }
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))}
+                {draft.vcardEmails.length === 0 ? (
+                  <p className="hint-text">No email addresses added.</p>
+                ) : (
+                  draft.vcardEmails.map((emailEntry, idx) => (
+                    <div key={idx} className="phone-edit-row">
+                      <select
+                        aria-label={`Hosted email ${idx + 1} type`}
+                        value={emailEntry.type}
+                        onChange={(e) => {
+                          const next = draft.vcardEmails.map((em, i) =>
+                            i === idx ? { ...em, type: e.target.value as VCardEmailType } : em,
+                          );
+                          onChange({ ...draft, vcardEmails: next });
+                        }}
+                      >
+                        {VCARD_EMAIL_TYPES.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        id={idx === 0 ? 'hvc-email' : `hvc-email-${idx}`}
+                        type="email"
+                        aria-label={`Hosted email ${idx + 1} address`}
+                        placeholder="name@example.com"
+                        value={emailEntry.address}
+                        onChange={(e) => {
+                          const next = draft.vcardEmails.map((em, i) =>
+                            i === idx ? { ...em, address: e.target.value } : em,
+                          );
+                          onChange({ ...draft, vcardEmails: next });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Remove hosted email ${idx + 1}`}
+                        onClick={() =>
+                          onChange({
+                            ...draft,
+                            vcardEmails: draft.vcardEmails.filter((_, i) => i !== idx),
+                          })
+                        }
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))
+                )}
 
                 <div className="field">
                   <label htmlFor="hvc-url">Website</label>
@@ -828,43 +1465,49 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
               {draft.links.length === 0 ? (
                 <p className="hint-text">Optional links shown below the card.</p>
               ) : (
-                draft.links.map((link, idx) => (
-                  <div key={idx} className="link-edit-row">
-                    <input
-                      placeholder="Label"
-                      value={link.label}
-                      onChange={(e) => {
-                        const next = draft.links.map((l, i) =>
-                          i === idx ? { ...l, label: e.target.value } : l,
-                        );
-                        onChange({ ...draft, links: next });
-                      }}
-                    />
-                    <input
-                      placeholder="https://..."
-                      value={link.url}
-                      onChange={(e) => {
-                        const next = draft.links.map((l, i) =>
-                          i === idx ? { ...l, url: e.target.value } : l,
-                        );
-                        onChange({ ...draft, links: next });
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label="Remove link"
-                      onClick={() =>
-                        onChange({
-                          ...draft,
-                          links: draft.links.filter((_, i) => i !== idx),
-                        })
-                      }
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))
+                draft.links.map((link, idx) => {
+                  const linkErr = getLinkError(link);
+                  return (
+                    <div key={idx} className="link-edit-stack">
+                      <div className="link-edit-row">
+                        <input
+                          placeholder="Label"
+                          value={link.label}
+                          onChange={(e) => {
+                            const next = draft.links.map((l, i) =>
+                              i === idx ? { ...l, label: e.target.value } : l,
+                            );
+                            onChange({ ...draft, links: next });
+                          }}
+                        />
+                        <input
+                          placeholder="https://..."
+                          value={link.url}
+                          onChange={(e) => {
+                            const next = draft.links.map((l, i) =>
+                              i === idx ? { ...l, url: e.target.value } : l,
+                            );
+                            onChange({ ...draft, links: next });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Remove link"
+                          onClick={() =>
+                            onChange({
+                              ...draft,
+                              links: draft.links.filter((_, i) => i !== idx),
+                            })
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                      {linkErr && <span className="error-text">{linkErr}</span>}
+                    </div>
+                  );
+                })
               )}
             </div>
           </>
@@ -873,141 +1516,193 @@ export function HostedPanel({ draft, onChange }: HostedPanelProps) {
         {generationError && <p className="error-text">{generationError}</p>}
       </div>
 
-      {/* Zero-Token GitHub Publish Flow */}
+      {/* Smart Save / Publish Section */}
       <div className="control-group">
-        <h3>Publish to GitHub (No Token Needed)</h3>
-        <p className="hint-text">
-          Commit <code>{repoPath || 'public/p/<slug>/index.html'}</code> directly via GitHub’s web
-          editor using your logged-in GitHub session—GitHub Pages deploys automatically in ~30s.
-        </p>
-        <div className="action-row">
-          <a
-            className={`btn-primary ${!githubNewFileUrl ? 'disabled' : ''}`}
-            href={githubNewFileUrl || undefined}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-disabled={!githubNewFileUrl}
-          >
-            <ExternalLink size={15} />
-            <span>Create on GitHub</span>
-          </a>
-          {isExistingSlug && githubEditFileUrl && (
-            <a
-              className="btn-secondary"
-              href={githubEditFileUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <ExternalLink size={15} />
-              <span>Edit Existing on GitHub</span>
-            </a>
-          )}
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={!generatedHtml}
-            onClick={handleCopyHtml}
-          >
-            {copiedHtml ? <Check size={15} /> : <Copy size={15} />}
-            <span>{copiedHtml ? 'Copied HTML' : 'Copy HTML'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={!generatedHtml}
-            onClick={handleDownloadHtml}
-          >
-            <Download size={15} />
-            <span>Download HTML</span>
-          </button>
-        </div>
-      </div>
+        <h3>
+          {isUpdatingExisting
+            ? `Save Updates to ${draft.kind === 'redirect' ? '/r/' : '/p/'}${draft.slug}`
+            : 'Publish New Page to GitHub'}
+        </h3>
 
-      {/* List & Edit Existing Slugs */}
-      <div className="control-group">
-        <div className="group-header">
-          <h3>Existing Hosted Slugs</h3>
-          <button
-            type="button"
-            className="btn-ghost-xs"
-            disabled={loadingSlugs}
-            onClick={handleLoadSlugs}
-          >
-            <RefreshCw size={13} className={loadingSlugs ? 'spin' : ''} />
-            <span>{loadingSlugs ? 'Loading...' : 'Load from Repo'}</span>
-          </button>
-        </div>
-        {slugListError && <p className="error-text">{slugListError}</p>}
+        {isUpdatingExisting ? (
+          <>
+            <p className="hint-text">
+              File <code>{repoPath}</code> already exists on <code>main</code>. Save directly with a
+              GitHub token, or use the zero-token guided editor below.
+            </p>
 
-        {unlockTarget && (
-          <div className="sub-card">
-            <div className="group-header">
-              <span className="sub-label">
-                <Unlock size={12} /> Decrypt “{unlockTarget.slug}” to edit
-              </span>
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => {
-                  setUnlockTarget(null);
-                  setUnlockError(null);
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-            <div className="phone-edit-row" style={{ gridTemplateColumns: '1fr auto' }}>
-              <input
-                type="password"
-                placeholder="Paste saved key or QR URL#key"
-                value={unlockKeyInput}
-                onChange={(e) => setUnlockKeyInput(e.target.value)}
-              />
-              <button type="button" className="btn-primary" onClick={handleDecryptExisting}>
-                Unlock
-              </button>
-            </div>
-            {unlockError && <span className="error-text">{unlockError}</span>}
-          </div>
-        )}
-
-        {existingSlugs.length === 0 ? (
-          <p className="hint-text">
-            Click “Load from Repo” to inspect or update existing <code>/p/</code> pages and{' '}
-            <code>/r/</code> redirects in {REPO_OWNER}/{REPO_NAME}.
-          </p>
-        ) : (
-          <ul className="slug-list">
-            {existingSlugs.map((item) => (
-              <li key={item.path} className="slug-item">
-                <div>
-                  <span className={`slug-kind ${item.kind}`}>
-                    {item.kind === 'redirect' ? '/r/' : '/p/'}
-                  </span>
-                  <strong>{item.slug}</strong>
-                  {item.encrypted && (
-                    <span className="slug-meta">
-                      {' '}
-                      · <Lock size={11} style={{ verticalAlign: '-1px' }} /> Encrypted
-                    </span>
-                  )}
-                  {item.record?.kind === 'redirect' && (
-                    <span className="slug-meta"> → {item.record.targetUrl}</span>
-                  )}
-                  {item.record?.kind === 'page' && (
-                    <span className="slug-meta"> · {item.record.title}</span>
-                  )}
-                </div>
+            {/* Primary Save Buttons for Updating Existing */}
+            <div className="action-row">
+              {token.trim() && (
                 <button
                   type="button"
-                  className="btn-ghost-xs"
-                  onClick={() => handleSelectExisting(item)}
+                  className="btn-primary"
+                  disabled={publishing || Boolean(generationError)}
+                  onClick={() => void handleDirectPublish()}
                 >
-                  {item.encrypted ? 'Unlock & Edit' : 'Load'}
+                  <Send size={15} />
+                  <span>{publishing ? 'Saving to GitHub…' : 'Save Changes to GitHub'}</span>
                 </button>
-              </li>
-            ))}
-          </ul>
+              )}
+              <button
+                type="button"
+                className={token.trim() ? 'btn-secondary' : 'btn-primary'}
+                disabled={!repoPath || Boolean(generationError)}
+                onClick={() => void handleGuidedUpdateOnGitHub()}
+              >
+                <ExternalLink size={15} />
+                <span>Copy HTML &amp; Open GitHub Editor</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(generationError)}
+                onClick={() => void handleCopyHtml()}
+              >
+                {copiedHtml ? <Check size={15} /> : <Copy size={15} />}
+                <span>{copiedHtml ? 'Copied HTML' : 'Copy HTML'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(generationError)}
+                onClick={() => void handleDownloadHtml()}
+              >
+                <Download size={15} />
+                <span>Download</span>
+              </button>
+            </div>
+
+            {guidedEditCopied && (
+              <div className="status-box success">
+                <p>
+                  <strong>Updated HTML copied!</strong> In the GitHub editor tab: press{' '}
+                  <code>Cmd/Ctrl+A</code> → <code>Cmd/Ctrl+V</code> → click{' '}
+                  <strong>Commit changes</strong>. GitHub Pages updates in ~30s.
+                </p>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="hint-text">
+              Commit <code>{repoPath || 'public/p/<slug>/index.html'}</code> via GitHub’s web editor
+              (no token needed), or save in 1 click with an optional fine-grained token.
+            </p>
+            <div className="action-row">
+              <a
+                className={`btn-primary ${!githubNewFileUrl ? 'disabled' : ''}`}
+                href={githubNewFileUrl || undefined}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-disabled={!githubNewFileUrl}
+              >
+                <ExternalLink size={15} />
+                <span>Create on GitHub (No Token)</span>
+              </a>
+              {token.trim() && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={publishing || Boolean(generationError)}
+                  onClick={() => void handleDirectPublish()}
+                >
+                  <Send size={15} />
+                  <span>{publishing ? 'Publishing…' : '1-Click Publish (PAT)'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(generationError)}
+                onClick={() => void handleCopyHtml()}
+              >
+                {copiedHtml ? <Check size={15} /> : <Copy size={15} />}
+                <span>{copiedHtml ? 'Copied HTML' : 'Copy HTML'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(generationError)}
+                onClick={() => void handleDownloadHtml()}
+              >
+                <Download size={15} />
+                <span>Download</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* Collapsible Optional 1-Click Direct Save via GitHub PAT */}
+        <details
+          className="pat-details"
+          open={showPatBox}
+          onToggle={(e) => setShowPatBox((e.currentTarget as HTMLDetailsElement).open)}
+        >
+          <summary>
+            <KeyRound size={13} />{' '}
+            {token.trim()
+              ? '1-Click Direct Save enabled (GitHub PAT configured)'
+              : 'Optional: Enable 1-Click Save & Update (GitHub PAT — skip copy/paste)'}
+          </summary>
+          <div className="pat-body">
+            <p className="hint-text">
+              Create a{' '}
+              <a
+                href="https://github.com/settings/personal-access-tokens/new"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                fine-grained PAT
+              </a>{' '}
+              scoped <strong>only</strong> to <code>Contents: Read &amp; Write</code> on{' '}
+              <code>
+                {REPO_OWNER}/{REPO_NAME}
+              </code>
+              . Stored in <code>sessionStorage</code> by default.
+            </p>
+            <div className="quick-open-row">
+              <input
+                id="gh-pat"
+                type="password"
+                autoComplete="off"
+                placeholder="github_pat_..."
+                value={token}
+                onChange={(e) => handleTokenChange(e.target.value)}
+              />
+              {token && (
+                <button type="button" className="btn-ghost-xs" onClick={handleLogout}>
+                  <LogOut size={13} /> Clear
+                </button>
+              )}
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={persistLocal}
+                onChange={(e) => handlePersistChange(e.target.checked)}
+              />
+              <span>Remember token in localStorage across browser sessions</span>
+            </label>
+          </div>
+        </details>
+
+        {publishStatus && (
+          <div className={`status-box ${publishStatus.type}`}>
+            <p>{publishStatus.message}</p>
+            {publishStatus.commitUrl && (
+              <div className="status-links">
+                <a href={publishStatus.commitUrl} target="_blank" rel="noopener noreferrer">
+                  View Commit <ExternalLink size={12} />
+                </a>
+                {publishStatus.publicUrl && (
+                  <a href={publishStatus.publicUrl} target="_blank" rel="noopener noreferrer">
+                    Open Live Page <ExternalLink size={12} />
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

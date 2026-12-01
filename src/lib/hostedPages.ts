@@ -43,6 +43,8 @@ const HOSTED_CARD_CSS = `
     .unlock-row { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 1rem; }
     .unlock-row input { width: 100%; border-radius: 0.65rem; border: 1px solid #334155; background: #0f172a; color: #f8fafc; padding: 0.72rem 0.85rem; font: inherit; font-size: 0.92rem; }
     footer { margin-top: 1.5rem; text-align: center; font-size: 0.76rem; color: #64748b; }
+    footer a { color: #94a3b8; text-decoration: none; border-bottom: 1px dotted #475569; }
+    footer a:hover { color: #38bdf8; border-bottom-color: #38bdf8; }
 `.trim();
 
 export const REPO_OWNER = 'EngHabu';
@@ -497,7 +499,7 @@ export function generateHostedPageHtml(data: HostedPageData): string {
     ${vcardDetailsHtml}
     ${vcardDownloadHtml}
     ${linksHtml}
-    <footer>Public page hosted on GitHub Pages</footer>
+    <footer>Public page hosted on GitHub Pages · <a href="../../?edit=p/${escapeHtml(sanitized.slug)}">Edit page</a></footer>
   </main>
   <script id="qr-meta" type="application/json">${safeJson}</script>
 </body>
@@ -579,4 +581,73 @@ export function buildGitHubNewFileUrl(repoPath: string, content: string, commitM
  */
 export function buildGitHubEditFileUrl(repoPath: string): string {
   return `https://github.com/${REPO_OWNER}/${REPO_NAME}/edit/${REPO_BRANCH}/${repoPath}`;
+}
+
+export interface ParsedHostedTarget {
+  kind: HostedRecordKind;
+  slug: string;
+  key?: string;
+}
+
+/**
+ * Parses a hosted QR URL or shorthand (`https://enghabu.github.io/qrcodes/p/luggage-tag/#<key>`,
+ * `p/luggage-tag#<key>`, `/r/demo-link`) into `{ kind, slug, key }`.
+ */
+export function parseHostedQrUrl(raw: string): ParsedHostedTarget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let pathPart = trimmed;
+  let keyPart: string | undefined;
+
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx !== -1) {
+    pathPart = trimmed.slice(0, hashIdx);
+    const rawKey = trimmed.slice(hashIdx + 1).trim();
+    if (rawKey) keyPart = rawKey;
+  }
+
+  // Strip query string if present
+  const qIdx = pathPart.indexOf('?');
+  if (qIdx !== -1) {
+    pathPart = pathPart.slice(0, qIdx);
+  }
+
+  // If full URL, extract pathname
+  if (/^https?:\/\//i.test(pathPart)) {
+    try {
+      const parsed = new URL(pathPart);
+      pathPart = parsed.pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  // Match /p/<slug> or /r/<slug> anywhere at the tail (with optional /index.html or trailing slash)
+  const match = pathPart.match(/(?:^|\/)(p|r)\/([a-z0-9][a-z0-9-]{0,63})(?:\/(?:index\.html)?)?$/i);
+  if (!match || !match[1] || !match[2]) return null;
+
+  const kind: HostedRecordKind = match[1].toLowerCase() === 'r' ? 'redirect' : 'page';
+  const slug = match[2].toLowerCase();
+  if (!validateSlug(slug).valid) return null;
+
+  return { kind, slug, key: keyPart };
+}
+
+/**
+ * Parses `?edit=p/<slug>` or `?edit=r/<slug>` (plus optional `#<key>` hash) from the app URL.
+ */
+export function parseEditQueryFromLocation(search: string, hash: string): ParsedHostedTarget | null {
+  const params = new URLSearchParams(search);
+  const editParam = params.get('edit')?.trim();
+  if (!editParam) return null;
+
+  const target = parseHostedQrUrl(editParam);
+  if (!target) return null;
+
+  const hashKey = hash.replace(/^#/, '').trim();
+  if (hashKey && !target.key) {
+    target.key = hashKey;
+  }
+  return target;
 }

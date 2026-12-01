@@ -177,7 +177,7 @@
     dl.appendChild(row);
   }
 
-  function renderDecrypted(root, record) {
+  function renderDecrypted(root, record, keyStr) {
     while (root.firstChild) root.removeChild(root.firstChild);
 
     if (record.kind === 'redirect') {
@@ -302,7 +302,25 @@
     }
 
     var footer = document.createElement('footer');
-    footer.textContent = 'End-to-end encrypted · Decrypted locally in your browser';
+    footer.appendChild(
+      document.createTextNode('End-to-end encrypted · Decrypted locally in your browser'),
+    );
+    var slug = String(record.slug || '').trim();
+    if (slug && keyStr) {
+      footer.appendChild(document.createTextNode(' · '));
+      var editLink = document.createElement('a');
+      var kindPrefix = record.kind === 'redirect' ? 'r' : 'p';
+      editLink.href =
+        '../../?edit=' +
+        encodeURIComponent(kindPrefix + '/' + slug) +
+        '#' +
+        encodeURIComponent(keyStr);
+      editLink.textContent = 'Edit page';
+      editLink.style.color = '#94a3b8';
+      editLink.style.textDecoration = 'none';
+      editLink.style.borderBottom = '1px dotted #475569';
+      footer.appendChild(editLink);
+    }
     root.appendChild(footer);
   }
 
@@ -393,7 +411,7 @@
       .then(function (plainBuf) {
         var text = new TextDecoder().decode(plainBuf);
         var record = JSON.parse(text);
-        renderDecrypted(root, record);
+        renderDecrypted(root, record, keyStr);
       })
       .catch(function () {
         renderLocked(root, 'Unable to decrypt — the access key may be incorrect or incomplete.');

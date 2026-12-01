@@ -172,7 +172,10 @@ describe('Automated QR Scannability Verification (jsQR)', () => {
         { type: 'CELL', number: '+1-555-0100' },
         { type: 'WORK', number: '+1-555-0199' },
       ],
-      email: 'alex@example.com',
+      emails: [
+        { type: 'HOME', address: 'alex@home.example' },
+        { type: 'WORK', address: 'alex@work.example' },
+      ],
       url: 'https://example.com',
       street: '',
       city: 'San Francisco',

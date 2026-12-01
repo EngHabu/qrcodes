@@ -1,9 +1,11 @@
-import { encodeVCard, normalizeVCardPhones } from './encoders';
+import { encodeVCard, normalizeVCardEmails, normalizeVCardPhones } from './encoders';
 import type {
+  HostedEncryptedEnvelope,
   HostedPageData,
   HostedRecord,
   HostedRecordKind,
   HostedRedirectData,
+  VCardEmailType,
   VCardPayload,
   VCardPhoneType,
 } from './types';
@@ -15,6 +17,33 @@ const PHONE_TYPE_LABELS: Record<VCardPhoneType, string> = {
   FAX: 'Fax',
   OTHER: 'Phone',
 };
+
+const EMAIL_TYPE_LABELS: Record<VCardEmailType, string> = {
+  HOME: 'Personal Email',
+  WORK: 'Work Email',
+  OTHER: 'Email',
+};
+
+const HOSTED_CARD_CSS = `
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: linear-gradient(160deg, #0f172a 0%, #1e293b 100%); color: #f8fafc; min-height: 100vh; margin: 0; padding: 1.5rem 1rem; display: flex; align-items: center; justify-content: center; }
+    .card { width: 100%; max-width: 30rem; background: rgba(30, 41, 59, 0.92); border: 1px solid #334155; border-radius: 1.25rem; padding: 1.75rem; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.35); }
+    h1 { font-size: 1.45rem; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
+    .subtitle { color: #94a3b8; margin: 0 0 1.15rem; font-size: 0.96rem; }
+    .body-text { color: #e2e8f0; line-height: 1.6; white-space: pre-wrap; margin-bottom: 1.25rem; font-size: 0.95rem; }
+    .links { display: flex; flex-direction: column; gap: 0.65rem; margin-top: 1rem; }
+    .link-btn { display: block; text-align: center; padding: 0.78rem 1rem; border-radius: 0.75rem; background: #0f172a; border: 1px solid #334155; color: #f8fafc; text-decoration: none; font-weight: 500; transition: border-color 0.15s, background 0.15s; }
+    .link-btn:hover { border-color: #38bdf8; background: #172554; }
+    .meta-list { margin: 1rem 0 1.25rem; padding: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+    .meta-list div { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #334155; padding-bottom: 0.5rem; font-size: 0.9rem; }
+    .meta-list dt { color: #94a3b8; flex-shrink: 0; }
+    .meta-list dd { margin: 0; text-align: right; word-break: break-word; }
+    .meta-list a { color: #38bdf8; text-decoration: none; }
+    .btn-primary { display: block; width: 100%; text-align: center; background: #38bdf8; color: #0f172a; font-weight: 700; text-decoration: none; padding: 0.82rem 1.2rem; border-radius: 0.75rem; margin-top: 1rem; border: none; font: inherit; cursor: pointer; }
+    .unlock-row { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 1rem; }
+    .unlock-row input { width: 100%; border-radius: 0.65rem; border: 1px solid #334155; background: #0f172a; color: #f8fafc; padding: 0.72rem 0.85rem; font: inherit; font-size: 0.92rem; }
+    footer { margin-top: 1.5rem; text-align: center; font-size: 0.76rem; color: #64748b; }
+`.trim();
 
 export const REPO_OWNER = 'EngHabu';
 export const REPO_NAME = 'qrcodes';
@@ -225,17 +254,24 @@ export function generateRedirectHtml(data: HostedRedirectData): string {
 `;
 }
 
-/**
- * Generates an XSS-hardened, zero-JS static HTML page for /p/<slug>/index.html.
- * CSP blocks all scripts (`default-src 'none'; style-src 'unsafe-inline'`),
- * all text is strictly HTML-escaped, and all link schemes are strictly validated.
- */
-export function generateHostedPageHtml(data: HostedPageData): string {
-  const slugCheck = validateSlug(data.slug);
+export function sanitizeHostedRecord(record: HostedRecord): HostedRecord {
+  const slugCheck = validateSlug(record.slug);
   if (!slugCheck.valid) throw new Error(slugCheck.error);
 
+  if (record.kind === 'redirect') {
+    const urlCheck = validateHttpUrl(record.targetUrl);
+    if (!urlCheck.valid || !urlCheck.normalized) throw new Error(urlCheck.error);
+    return {
+      kind: 'redirect',
+      slug: record.slug,
+      targetUrl: urlCheck.normalized,
+      title: record.title.trim(),
+      updatedAt: record.updatedAt || new Date().toISOString(),
+    };
+  }
+
   const sanitizedLinks: Array<{ label: string; url: string }> = [];
-  for (const link of data.links) {
+  for (const link of record.links) {
     if (!link.url.trim() && !link.label.trim()) continue;
     const check = validateSafeLinkUrl(link.url);
     if (!check.valid || !check.normalized) {
@@ -247,51 +283,123 @@ export function generateHostedPageHtml(data: HostedPageData): string {
     });
   }
 
-  let vcardDownloadHtml = '';
-  let vcardDetailsHtml = '';
-  let normalizedVCardMeta: Partial<VCardPayload> | undefined;
-  if (data.pageType === 'vcard' && data.vcard) {
-    const phones = normalizeVCardPhones(data.vcard)
+  let normalizedVCard: Partial<VCardPayload> | undefined;
+  if (record.pageType === 'vcard' && record.vcard) {
+    const phones = normalizeVCardPhones(record.vcard)
       .map((entry) => ({
         type: entry.type,
         number: entry.number.trim().replace(/[\r\n]+/g, ''),
       }))
       .filter((entry) => entry.number.length > 0);
 
-    const fullVCard: VCardPayload = {
-      firstName: data.vcard.firstName ?? '',
-      lastName: data.vcard.lastName ?? '',
-      organization: data.vcard.organization ?? '',
-      title: data.vcard.title ?? '',
-      phones,
-      email: data.vcard.email ?? '',
-      url: data.vcard.url ?? '',
-      street: data.vcard.street ?? '',
-      city: data.vcard.city ?? '',
-      state: data.vcard.state ?? '',
-      zip: data.vcard.zip ?? '',
-      country: data.vcard.country ?? '',
-      note: data.vcard.note ?? '',
-    };
+    const emails = normalizeVCardEmails(record.vcard)
+      .map((entry) => ({
+        type: entry.type,
+        address: entry.address.trim().replace(/[\r\n]+/g, ''),
+      }))
+      .filter((entry) => entry.address.length > 0);
 
-    if (fullVCard.url.trim()) {
-      const urlCheck = validateHttpUrl(fullVCard.url);
-      if (!urlCheck.valid) {
+    let normalizedUrl = (record.vcard.url ?? '').trim();
+    if (normalizedUrl) {
+      const urlCheck = validateHttpUrl(normalizedUrl);
+      if (!urlCheck.valid || !urlCheck.normalized) {
         throw new Error(`Invalid vCard website URL: ${urlCheck.error}`);
       }
-      fullVCard.url = urlCheck.normalized!;
+      normalizedUrl = urlCheck.normalized;
     }
 
-    normalizedVCardMeta = {
-      ...data.vcard,
+    normalizedVCard = {
+      firstName: (record.vcard.firstName ?? '').trim(),
+      lastName: (record.vcard.lastName ?? '').trim(),
+      organization: (record.vcard.organization ?? '').trim(),
+      title: (record.vcard.title ?? '').trim(),
       phones,
-      url: fullVCard.url,
+      emails,
+      url: normalizedUrl,
+      street: (record.vcard.street ?? '').trim(),
+      city: (record.vcard.city ?? '').trim(),
+      state: (record.vcard.state ?? '').trim(),
+      zip: (record.vcard.zip ?? '').trim(),
+      country: (record.vcard.country ?? '').trim(),
+      note: (record.vcard.note ?? '').trim(),
     };
-    delete normalizedVCardMeta.phone;
+  }
+
+  return {
+    kind: 'page',
+    slug: record.slug,
+    pageType: record.pageType,
+    title: record.title.trim() || record.slug,
+    subtitle: record.subtitle.trim(),
+    body: record.body.trim(),
+    links: sanitizedLinks,
+    vcard: record.pageType === 'vcard' ? normalizedVCard : undefined,
+    updatedAt: record.updatedAt || new Date().toISOString(),
+  };
+}
+
+/**
+ * Generates a compact, strictly CSP-hardened HTML page holding ONLY an AES-GCM ciphertext
+ * envelope. No plaintext name, phone, email, address, or URL is ever committed to git.
+ * Decryption happens client-side via `../../decrypt.js` using the `#key` fragment on the QR URL.
+ */
+export function generateEncryptedHostedHtml(envelope: HostedEncryptedEnvelope): string {
+  const safeJson = serializeSafeJsonForScriptTag(envelope);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Encrypted QR Page</title>
+  <style>
+    ${HOSTED_CARD_CSS}
+  </style>
+</head>
+<body>
+  <main id="app-card" class="card">
+    <h1>Encrypted QR Page</h1>
+    <p class="subtitle">Decrypting locally in your browser…</p>
+  </main>
+  <script id="qr-enc" type="application/json">${safeJson}</script>
+  <script src="../../decrypt.js" defer></script>
+</body>
+</html>
+`;
+}
+
+/**
+ * Generates an XSS-hardened, zero-JS static HTML page for /p/<slug>/index.html
+ * (also used directly for the live preview iframe inside QR Studio).
+ */
+export function generateHostedPageHtml(data: HostedPageData): string {
+  const sanitized = sanitizeHostedRecord(data) as HostedPageData;
+  const sanitizedLinks = sanitized.links;
+
+  let vcardDownloadHtml = '';
+  let vcardDetailsHtml = '';
+  if (sanitized.pageType === 'vcard' && sanitized.vcard) {
+    const fullVCard: VCardPayload = {
+      firstName: sanitized.vcard.firstName ?? '',
+      lastName: sanitized.vcard.lastName ?? '',
+      organization: sanitized.vcard.organization ?? '',
+      title: sanitized.vcard.title ?? '',
+      phones: normalizeVCardPhones(sanitized.vcard),
+      emails: normalizeVCardEmails(sanitized.vcard),
+      url: sanitized.vcard.url ?? '',
+      street: sanitized.vcard.street ?? '',
+      city: sanitized.vcard.city ?? '',
+      state: sanitized.vcard.state ?? '',
+      zip: sanitized.vcard.zip ?? '',
+      country: sanitized.vcard.country ?? '',
+      note: sanitized.vcard.note ?? '',
+    };
 
     const vcfString = encodeVCard(fullVCard);
     const vcfHref = `data:text/vcard;charset=utf-8,${encodeURIComponent(vcfString)}`;
-    const filename = `${data.slug}.vcf`;
+    const filename = `${sanitized.slug}.vcf`;
 
     const rows: string[] = [];
     if (fullVCard.organization.trim()) {
@@ -309,10 +417,11 @@ export function generateHostedPageHtml(data: HostedPageData): string {
         )}</a></dd></div>`,
       );
     }
-    if (fullVCard.email.trim()) {
+    for (const emailEntry of fullVCard.emails) {
+      const label = EMAIL_TYPE_LABELS[emailEntry.type] ?? 'Email';
       rows.push(
-        `<div><dt>Email</dt><dd><a href="${escapeHtml(`mailto:${fullVCard.email.trim()}`)}">${escapeHtml(
-          fullVCard.email.trim(),
+        `<div><dt>${escapeHtml(label)}</dt><dd><a href="${escapeHtml(`mailto:${emailEntry.address}`)}">${escapeHtml(
+          emailEntry.address,
         )}</a></dd></div>`,
       );
     }
@@ -324,6 +433,19 @@ export function generateHostedPageHtml(data: HostedPageData): string {
       );
     }
 
+    const addrParts = [
+      fullVCard.street.trim(),
+      [fullVCard.city.trim(), fullVCard.state.trim()].filter(Boolean).join(', '),
+      fullVCard.zip.trim(),
+      fullVCard.country.trim(),
+    ].filter(Boolean);
+    if (addrParts.length > 0) {
+      rows.push(`<div><dt>Address</dt><dd>${escapeHtml(addrParts.join(' · '))}</dd></div>`);
+    }
+    if (fullVCard.note.trim()) {
+      rows.push(`<div><dt>Note</dt><dd>${escapeHtml(fullVCard.note.trim())}</dd></div>`);
+    }
+
     if (rows.length > 0) {
       vcardDetailsHtml = `<dl class="meta-list">${rows.join('')}</dl>`;
     }
@@ -332,13 +454,13 @@ export function generateHostedPageHtml(data: HostedPageData): string {
     )}">Save Contact (.vcf)</a>`;
   }
 
-  const title = data.title.trim() || data.slug;
+  const title = sanitized.title;
   const escapedTitle = escapeHtml(title);
-  const subtitleHtml = data.subtitle.trim()
-    ? `<p class="subtitle">${escapeHtml(data.subtitle.trim())}</p>`
+  const subtitleHtml = sanitized.subtitle
+    ? `<p class="subtitle">${escapeHtml(sanitized.subtitle)}</p>`
     : '';
-  const bodyHtml = data.body.trim()
-    ? `<div class="body-text">${escapeHtml(data.body.trim())}</div>`
+  const bodyHtml = sanitized.body
+    ? `<div class="body-text">${escapeHtml(sanitized.body)}</div>`
     : '';
 
   const linksHtml =
@@ -353,18 +475,7 @@ export function generateHostedPageHtml(data: HostedPageData): string {
           .join('')}</nav>`
       : '';
 
-  const metaPayload: HostedPageData = {
-    kind: 'page',
-    slug: data.slug,
-    pageType: data.pageType,
-    title,
-    subtitle: data.subtitle.trim(),
-    body: data.body.trim(),
-    links: sanitizedLinks,
-    vcard: data.pageType === 'vcard' ? normalizedVCardMeta : undefined,
-    updatedAt: data.updatedAt || new Date().toISOString(),
-  };
-  const safeJson = serializeSafeJsonForScriptTag(metaPayload);
+  const safeJson = serializeSafeJsonForScriptTag(sanitized);
 
   return `<!doctype html>
 <html lang="en">
@@ -375,22 +486,7 @@ export function generateHostedPageHtml(data: HostedPageData): string {
   <meta name="referrer" content="no-referrer" />
   <title>${escapedTitle}</title>
   <style>
-    * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: linear-gradient(160deg, #0f172a 0%, #1e293b 100%); color: #f8fafc; min-height: 100vh; margin: 0; padding: 2rem 1rem; display: flex; align-items: center; justify-content: center; }
-    .card { width: 100%; max-width: 30rem; background: rgba(30, 41, 59, 0.92); border: 1px solid #334155; border-radius: 1.25rem; padding: 2rem; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.35); }
-    h1 { font-size: 1.5rem; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
-    .subtitle { color: #94a3b8; margin: 0 0 1.25rem; font-size: 0.98rem; }
-    .body-text { color: #e2e8f0; line-height: 1.6; white-space: pre-wrap; margin-bottom: 1.5rem; font-size: 0.96rem; }
-    .links { display: flex; flex-direction: column; gap: 0.7rem; margin-top: 1rem; }
-    .link-btn { display: block; text-align: center; padding: 0.8rem 1rem; border-radius: 0.75rem; background: #0f172a; border: 1px solid #334155; color: #f8fafc; text-decoration: none; font-weight: 500; transition: border-color 0.15s, background 0.15s; }
-    .link-btn:hover { border-color: #38bdf8; background: #172554; }
-    .meta-list { margin: 1rem 0 1.25rem; padding: 0; display: flex; flex-direction: column; gap: 0.65rem; }
-    .meta-list div { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #334155; padding-bottom: 0.5rem; font-size: 0.92rem; }
-    .meta-list dt { color: #94a3b8; }
-    .meta-list dd { margin: 0; text-align: right; word-break: break-word; }
-    .meta-list a { color: #38bdf8; text-decoration: none; }
-    .btn-primary { display: block; text-align: center; background: #38bdf8; color: #0f172a; font-weight: 700; text-decoration: none; padding: 0.85rem 1.25rem; border-radius: 0.75rem; margin-top: 1rem; }
-    footer { margin-top: 1.75rem; text-align: center; font-size: 0.78rem; color: #64748b; }
+    ${HOSTED_CARD_CSS}
   </style>
 </head>
 <body>
@@ -446,6 +542,28 @@ export function parseHostedRecordFromHtml(html: string): HostedRecord | null {
 }
 
 /**
+ * Extracts an encrypted AES-GCM envelope from a generated encrypted HTML file.
+ */
+export function parseEncryptedEnvelopeFromHtml(html: string): HostedEncryptedEnvelope | null {
+  const match = html.match(/<script\s+id="qr-enc"\s+type="application\/json">([\s\S]*?)<\/script>/i);
+  if (!match || !match[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]) as Partial<HostedEncryptedEnvelope>;
+    if (
+      parsed.v === 1 &&
+      parsed.alg === 'A128GCM' &&
+      typeof parsed.iv === 'string' &&
+      typeof parsed.ct === 'string'
+    ) {
+      return { v: 1, alg: 'A128GCM', iv: parsed.iv, ct: parsed.ct };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Builds a zero-token GitHub "Create new file" URL prefilled with path and file content.
  */
 export function buildGitHubNewFileUrl(repoPath: string, content: string, commitMessage: string): string {
@@ -454,4 +572,11 @@ export function buildGitHubNewFileUrl(repoPath: string, content: string, commitM
   params.set('value', content);
   params.set('message', commitMessage);
   return `https://github.com/${REPO_OWNER}/${REPO_NAME}/new/${REPO_BRANCH}?${params.toString()}`;
+}
+
+/**
+ * Builds a zero-token GitHub "Edit file" URL for updating an existing hosted slug.
+ */
+export function buildGitHubEditFileUrl(repoPath: string): string {
+  return `https://github.com/${REPO_OWNER}/${REPO_NAME}/edit/${REPO_BRANCH}/${repoPath}`;
 }

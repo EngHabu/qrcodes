@@ -338,6 +338,9 @@ export function StylePanel({ style, onChange }: StylePanelProps) {
                   onChange({ ...style, overlay: { ...style.overlay, emoji: e.target.value } })
                 }
               />
+              <span className="hint-text">
+                Extrudes as a single-color silhouette in 3D STL (upload an SVG for sharpest 3D vector detail).
+              </span>
             </div>
           </div>
         )}

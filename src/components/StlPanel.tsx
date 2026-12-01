@@ -1,14 +1,23 @@
 import { Layers, Printer } from 'lucide-react';
 import type { StlGenerationResult } from '../lib/stlGenerator';
-import type { StlBaseShape, StlConfig } from '../lib/types';
+import type { StlOverlayRelief } from '../lib/stlOverlay';
+import type { OverlayType, StlAttachmentType, StlBaseShape, StlConfig } from '../lib/types';
 
 interface StlPanelProps {
   config: StlConfig;
   onChange: (next: StlConfig) => void;
   stlResult: StlGenerationResult | null;
+  overlayType: OverlayType;
+  overlayRelief: StlOverlayRelief | null;
 }
 
-export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
+export function StlPanel({
+  config,
+  onChange,
+  stlResult,
+  overlayType,
+  overlayRelief,
+}: StlPanelProps) {
   const colorSwapZMm = stlResult?.colorSwapZMm ?? config.baseThicknessMm;
   const totalDepthMm =
     stlResult?.dimensionsMm.depth ??
@@ -17,6 +26,76 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
   const layer020 = Math.round(colorSwapZMm / 0.2) + 1;
   const layer016 = Math.round(colorSwapZMm / 0.16) + 1;
   const smallModuleWarning = stlResult ? stlResult.moduleSizeMm < 0.85 : false;
+
+  const applyPreset = (preset: 'keychain' | 'luggage' | 'sign') => {
+    if (preset === 'keychain') {
+      onChange({
+        ...config,
+        sizeMm: 45,
+        baseThicknessMm: 2.2,
+        reliefHeightMm: 0.8,
+        baseShape: 'rounded',
+        cornerRadiusMm: 5,
+        raisedBorder: true,
+        borderWidthMm: 1.8,
+        borderHeightMm: 0.8,
+        attachment: 'keychain',
+        keychainHole: true,
+        keychainHoleDiameterMm: 4.0,
+      });
+    } else if (preset === 'luggage') {
+      onChange({
+        ...config,
+        sizeMm: 65,
+        baseThicknessMm: 2.6,
+        reliefHeightMm: 0.8,
+        baseShape: 'rounded',
+        cornerRadiusMm: 6,
+        raisedBorder: true,
+        borderWidthMm: 2.0,
+        borderHeightMm: 0.8,
+        attachment: 'luggage-tag',
+        keychainHole: false,
+        luggageSlotWidthMm: 16.0,
+        luggageSlotHeightMm: 4.5,
+        luggageHeaderHeightMm: 15.0,
+      });
+    } else {
+      onChange({
+        ...config,
+        sizeMm: 90,
+        baseThicknessMm: 2.4,
+        reliefHeightMm: 1.0,
+        baseShape: 'rounded',
+        cornerRadiusMm: 6,
+        raisedBorder: true,
+        borderWidthMm: 2.4,
+        borderHeightMm: 1.0,
+        attachment: 'none',
+        keychainHole: false,
+      });
+    }
+  };
+
+  const handleAttachmentChange = (nextAttachment: StlAttachmentType) => {
+    if (nextAttachment === 'luggage-tag' && config.attachment !== 'luggage-tag') {
+      onChange({
+        ...config,
+        attachment: 'luggage-tag',
+        keychainHole: false,
+        sizeMm: Math.max(config.sizeMm, 65),
+        baseThicknessMm: Math.max(config.baseThicknessMm, 2.6),
+        baseShape: config.baseShape === 'square' ? 'rounded' : config.baseShape,
+        cornerRadiusMm: Math.max(config.cornerRadiusMm, 6),
+      });
+      return;
+    }
+    onChange({
+      ...config,
+      attachment: nextAttachment,
+      keychainHole: nextAttachment === 'keychain',
+    });
+  };
 
   return (
     <div className="panel-section">
@@ -36,7 +115,10 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
         </p>
         {stlResult && (
           <div className="filament-metrics">
-            <span>Module pitch: {stlResult.moduleSizeMm.toFixed(2)} mm</span>
+            <span>
+              Size: {stlResult.dimensionsMm.width.toFixed(0)}×{stlResult.dimensionsMm.height.toFixed(0)} mm
+            </span>
+            <span>Pitch: {stlResult.moduleSizeMm.toFixed(2)} mm</span>
             <span>Triangles: {stlResult.triangleCount.toLocaleString()}</span>
           </div>
         )}
@@ -47,12 +129,40 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
         )}
       </div>
 
+      {/* Quick Presets */}
+      <div className="control-group">
+        <h3>Quick Print Presets</h3>
+        <div className="segmented-3">
+          <button
+            type="button"
+            className={config.attachment === 'keychain' && config.sizeMm <= 50 ? 'active' : ''}
+            onClick={() => applyPreset('keychain')}
+          >
+            Keychain (45mm)
+          </button>
+          <button
+            type="button"
+            className={config.attachment === 'luggage-tag' ? 'active' : ''}
+            onClick={() => applyPreset('luggage')}
+          >
+            Luggage Tag
+          </button>
+          <button
+            type="button"
+            className={config.attachment === 'none' && config.sizeMm >= 85 ? 'active' : ''}
+            onClick={() => applyPreset('sign')}
+          >
+            Sign (90mm)
+          </button>
+        </div>
+      </div>
+
       {/* Physical Dimensions */}
       <div className="control-group">
         <h3>Dimensions (mm)</h3>
         <div className="field">
           <label htmlFor="stl-size">
-            Physical Size / Diameter: <strong>{config.sizeMm} mm</strong>
+            Physical Width / Diameter: <strong>{config.sizeMm} mm</strong>
           </label>
           <input
             id="stl-size"
@@ -129,6 +239,103 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
         )}
       </div>
 
+      {/* Top Attachment */}
+      <div className="control-group">
+        <h3>Top Attachment</h3>
+        <div className="segmented-3">
+          {(
+            [
+              { id: 'none', label: 'None' },
+              { id: 'keychain', label: 'Keychain Hole' },
+              { id: 'luggage-tag', label: 'Luggage Slot' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={config.attachment === item.id ? 'active' : ''}
+              onClick={() => handleAttachmentChange(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {config.attachment === 'keychain' && (
+          <div className="field">
+            <label htmlFor="stl-khd">
+              Hole Diameter: <strong>{config.keychainHoleDiameterMm.toFixed(1)} mm</strong>
+            </label>
+            <input
+              id="stl-khd"
+              type="range"
+              min={2.5}
+              max={8.0}
+              step={0.5}
+              value={config.keychainHoleDiameterMm}
+              onChange={(e) =>
+                onChange({ ...config, keychainHoleDiameterMm: Number(e.target.value) })
+              }
+            />
+          </div>
+        )}
+
+        {config.attachment === 'luggage-tag' && (
+          <>
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="stl-sw">
+                  Slot Width: <strong>{config.luggageSlotWidthMm.toFixed(1)} mm</strong>
+                </label>
+                <input
+                  id="stl-sw"
+                  type="range"
+                  min={10}
+                  max={30}
+                  step={0.5}
+                  value={config.luggageSlotWidthMm}
+                  onChange={(e) =>
+                    onChange({ ...config, luggageSlotWidthMm: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="stl-sh">
+                  Slot Height: <strong>{config.luggageSlotHeightMm.toFixed(1)} mm</strong>
+                </label>
+                <input
+                  id="stl-sh"
+                  type="range"
+                  min={3.0}
+                  max={8.0}
+                  step={0.5}
+                  value={config.luggageSlotHeightMm}
+                  onChange={(e) =>
+                    onChange({ ...config, luggageSlotHeightMm: Number(e.target.value) })
+                  }
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor="stl-hh">
+                Top Strap Header Height: <strong>{config.luggageHeaderHeightMm.toFixed(0)} mm</strong>
+              </label>
+              <input
+                id="stl-hh"
+                type="range"
+                min={12}
+                max={26}
+                step={1}
+                value={config.luggageHeaderHeightMm}
+                onChange={(e) =>
+                  onChange({ ...config, luggageHeaderHeightMm: Number(e.target.value) })
+                }
+              />
+            </div>
+          </>
+        )}
+      </div>
+
       {/* Print Features */}
       <div className="control-group">
         <h3>3D Print Features</h3>
@@ -176,28 +383,19 @@ export function StlPanel({ config, onChange, stlResult }: StlPanelProps) {
         <label className="checkbox-row">
           <input
             type="checkbox"
-            checked={config.keychainHole}
-            onChange={(e) => onChange({ ...config, keychainHole: e.target.checked })}
+            checked={config.extrudeOverlay}
+            onChange={(e) => onChange({ ...config, extrudeOverlay: e.target.checked })}
           />
-          <span>Add keychain ring hole at top edge</span>
+          <span>Extrude center SVG logo / emoji in 3D relief</span>
         </label>
-        {config.keychainHole && (
-          <div className="field">
-            <label htmlFor="stl-khd">
-              Hole Diameter: <strong>{config.keychainHoleDiameterMm.toFixed(1)} mm</strong>
-            </label>
-            <input
-              id="stl-khd"
-              type="range"
-              min={2.5}
-              max={8.0}
-              step={0.5}
-              value={config.keychainHoleDiameterMm}
-              onChange={(e) =>
-                onChange({ ...config, keychainHoleDiameterMm: Number(e.target.value) })
-              }
-            />
-          </div>
+        {overlayType !== 'none' && config.extrudeOverlay && (
+          <p className="hint-text">
+            {overlayRelief?.kind === 'polygons'
+              ? 'Active: crisp vector SVG paths extruded at QR relief height.'
+              : overlayRelief?.kind === 'bitmap'
+                ? 'Active: silhouette extruded at QR relief height (upload a clean SVG for sharpest vector edges).'
+                : 'Select an emoji or upload an SVG/PNG in Design & Style to extrude in the center.'}
+          </p>
         )}
 
         <label className="checkbox-row">

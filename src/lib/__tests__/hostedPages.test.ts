@@ -1,12 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listHostedSlugs } from '../githubApi';
 import {
+  buildEncryptedPublicUrl,
+  decryptHostedRecord,
+  encryptHostedRecord,
+  extractEncryptionKey,
+  generateEncryptionKey,
+  isValidEncryptionKey,
+} from '../hostedCrypto';
+import {
+  buildGitHubEditFileUrl,
   buildGitHubNewFileUrl,
+  generateEncryptedHostedHtml,
   generateHostedPageHtml,
   generateRedirectHtml,
   getHostedPublicUrl,
   getHostedRepoPath,
   normalizeSlug,
+  parseEncryptedEnvelopeFromHtml,
   parseHostedRecordFromHtml,
   sanitizeSlugInput,
   validateHttpUrl,
@@ -156,8 +167,17 @@ describe('Hosted Pages Security & XSS Prevention', () => {
           { type: 'CELL', number: '+1-555-0100' },
           { type: 'WORK', number: '+1-555-0199' },
         ],
-        email: 'public@example.com',
+        emails: [
+          { type: 'HOME', address: 'personal@example.com' },
+          { type: 'WORK', address: 'work@example.com' },
+        ],
         url: 'https://example.com',
+        street: '123 Maker Way',
+        city: 'San Francisco',
+        state: 'CA',
+        zip: '94107',
+        country: 'USA',
+        note: 'Reward if found',
       },
       updatedAt: '2026-11-30T00:00:00Z',
     });
@@ -171,8 +191,14 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     expect(html).toContain('data:text/vcard;charset=utf-8,');
     expect(html).toContain('<dt>Mobile</dt><dd><a href="tel:+15550100">+1-555-0100</a></dd>');
     expect(html).toContain('<dt>Work Phone</dt><dd><a href="tel:+15550199">+1-555-0199</a></dd>');
+    expect(html).toContain('<dt>Personal Email</dt><dd><a href="mailto:personal@example.com">personal@example.com</a></dd>');
+    expect(html).toContain('<dt>Work Email</dt><dd><a href="mailto:work@example.com">work@example.com</a></dd>');
+    expect(html).toContain('123 Maker Way · San Francisco, CA · 94107 · USA');
+    expect(html).toContain('Reward if found');
     expect(html).toContain(encodeURIComponent('TEL;TYPE=CELL:+1-555-0100'));
     expect(html).toContain(encodeURIComponent('TEL;TYPE=WORK:+1-555-0199'));
+    expect(html).toContain(encodeURIComponent('EMAIL;TYPE=HOME:personal@example.com'));
+    expect(html).toContain(encodeURIComponent('EMAIL;TYPE=WORK:work@example.com'));
 
     // Only the non-executable application/json script block exists
     const scriptTags = html.match(/<script\b[^>]*>/gi) ?? [];
@@ -189,7 +215,69 @@ describe('Hosted Pages Security & XSS Prevention', () => {
         { type: 'CELL', number: '+1-555-0100' },
         { type: 'WORK', number: '+1-555-0199' },
       ]);
+      expect(parsed.vcard?.emails).toEqual([
+        { type: 'HOME', address: 'personal@example.com' },
+        { type: 'WORK', address: 'work@example.com' },
+      ]);
+      expect(parsed.vcard?.street).toBe('123 Maker Way');
     }
+  });
+
+  it('encrypts hosted vCard records with AES-128-GCM (#key fragment) leaving zero plaintext in HTML', async () => {
+    const key = generateEncryptionKey();
+    expect(isValidEncryptionKey(key)).toBe(true);
+    const fullUrl = buildEncryptedPublicUrl('https://enghabu.github.io/qrcodes/p/bag/', key);
+    expect(extractEncryptionKey(fullUrl)).toBe(key);
+
+    const secretRecord = {
+      kind: 'page' as const,
+      slug: 'bag',
+      pageType: 'vcard' as const,
+      title: 'Secret Traveler',
+      subtitle: 'Call if lost',
+      body: 'Private note',
+      links: [],
+      vcard: {
+        firstName: 'Secret',
+        lastName: 'Traveler',
+        phones: [
+          { type: 'CELL' as const, number: '+1-415-555-9876' },
+          { type: 'HOME' as const, number: '+1-415-555-4321' },
+        ],
+        emails: [
+          { type: 'HOME' as const, address: 'secret-home@example.net' },
+          { type: 'WORK' as const, address: 'secret-work@example.net' },
+        ],
+        street: '742 Evergreen Terrace',
+        city: 'Springfield',
+        state: 'OR',
+        zip: '97477',
+        country: 'USA',
+      },
+      updatedAt: '2026-12-01T00:00:00Z',
+    };
+
+    const envelope = await encryptHostedRecord(secretRecord, key);
+    const html = generateEncryptedHostedHtml(envelope);
+
+    // Zero sensitive plaintext in committed HTML
+    expect(html).not.toContain('Secret Traveler');
+    expect(html).not.toContain('+1-415-555-9876');
+    expect(html).not.toContain('secret-home@example.net');
+    expect(html).not.toContain('742 Evergreen Terrace');
+    expect(html).not.toContain(key);
+    expect(html).toContain("script-src 'self'; connect-src 'none';");
+    expect(html).toContain('<script src="../../decrypt.js" defer></script>');
+
+    // Envelope round-trip & decryption
+    const parsedEnvelope = parseEncryptedEnvelopeFromHtml(html);
+    expect(parsedEnvelope).not.toBeNull();
+    const decrypted = await decryptHostedRecord(parsedEnvelope!, key);
+    expect(decrypted).toEqual(secretRecord);
+
+    // Wrong key must fail authentication
+    const wrongKey = generateEncryptionKey();
+    await expect(decryptHostedRecord(parsedEnvelope!, wrongKey)).rejects.toThrow();
   });
 
   it('rejects javascript: links in hosted public pages', () => {
@@ -218,5 +306,8 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     const ghUrl = buildGitHubNewFileUrl('public/r/promo/index.html', '<html></html>', 'Add promo');
     expect(ghUrl).toContain('https://github.com/EngHabu/qrcodes/new/main?');
     expect(ghUrl).toContain('filename=public%2Fr%2Fpromo%2Findex.html');
+    expect(buildGitHubEditFileUrl('public/p/bio/index.html')).toBe(
+      'https://github.com/EngHabu/qrcodes/edit/main/public/p/bio/index.html',
+    );
   });
 });

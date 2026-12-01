@@ -26,6 +26,13 @@ export interface VCardPhone {
   number: string;
 }
 
+export type VCardEmailType = 'HOME' | 'WORK' | 'OTHER';
+
+export interface VCardEmail {
+  type: VCardEmailType;
+  address: string;
+}
+
 export interface VCardPayload {
   firstName: string;
   lastName: string;
@@ -34,7 +41,9 @@ export interface VCardPayload {
   phones: VCardPhone[];
   /** @deprecated Legacy single-phone field kept for backward compatibility with older hosted pages. */
   phone?: string;
-  email: string;
+  emails: VCardEmail[];
+  /** @deprecated Legacy single-email field kept for backward compatibility with older hosted pages. */
+  email?: string;
   url: string;
   street: string;
   city: string;
@@ -155,6 +164,7 @@ export interface QrStyleConfig {
 }
 
 export type StlBaseShape = 'square' | 'rounded' | 'circle';
+export type StlAttachmentType = 'none' | 'keychain' | 'luggage-tag';
 
 export interface StlConfig {
   sizeMm: number;            // physical width or diameter in mm (20 - 200)
@@ -165,14 +175,27 @@ export interface StlConfig {
   raisedBorder: boolean;
   borderWidthMm: number;
   borderHeightMm: number;
-  keychainHole: boolean;
+  attachment: StlAttachmentType;
+  /** @deprecated Use attachment === 'keychain'. Kept for backward compatibility. */
+  keychainHole?: boolean;
   keychainHoleDiameterMm: number;
   keychainTabWidthMm: number;
+  luggageSlotWidthMm: number;
+  luggageSlotHeightMm: number;
+  luggageHeaderHeightMm: number;
+  extrudeOverlay: boolean;
   inverted: boolean;         // true = recessed QR (light areas raised, dark modules recessed)
 }
 
 export type HostedMode = 'direct' | 'hosted';
 export type HostedRecordKind = 'redirect' | 'page';
+
+export interface HostedEncryptedEnvelope {
+  v: 1;
+  alg: 'A128GCM';
+  iv: string;
+  ct: string;
+}
 
 export interface HostedRedirectData {
   kind: 'redirect';
@@ -208,4 +231,6 @@ export interface HostedRepoFile {
   sha: string;
   publicUrl: string;
   record?: HostedRecord;
+  encrypted?: boolean;
+  envelope?: HostedEncryptedEnvelope;
 }

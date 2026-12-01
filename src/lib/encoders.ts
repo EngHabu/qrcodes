@@ -7,6 +7,8 @@ import type {
   SmsPayload,
   TextPayload,
   UrlPayload,
+  VCardEmail,
+  VCardEmailType,
   VCardPayload,
   VCardPhone,
   VCardPhoneType,
@@ -21,7 +23,14 @@ export const VCARD_PHONE_TYPES: ReadonlyArray<{ value: VCardPhoneType; label: st
   { value: 'OTHER', label: 'Other' },
 ];
 
+export const VCARD_EMAIL_TYPES: ReadonlyArray<{ value: VCardEmailType; label: string }> = [
+  { value: 'HOME', label: 'Personal' },
+  { value: 'WORK', label: 'Work' },
+  { value: 'OTHER', label: 'Other' },
+];
+
 const VALID_VCARD_PHONE_TYPES = new Set<string>(VCARD_PHONE_TYPES.map((t) => t.value));
+const VALID_VCARD_EMAIL_TYPES = new Set<string>(VCARD_EMAIL_TYPES.map((t) => t.value));
 
 export function normalizeVCardPhones(vcard?: Partial<VCardPayload>): VCardPhone[] {
   if (!vcard) return [];
@@ -43,6 +52,28 @@ export function getNextDefaultPhoneType(existing: ReadonlyArray<VCardPhone>): VC
   const used = new Set(existing.map((p) => p.type));
   const preferredOrder: VCardPhoneType[] = ['CELL', 'WORK', 'HOME', 'OTHER', 'FAX'];
   return preferredOrder.find((t) => !used.has(t)) ?? 'CELL';
+}
+
+export function normalizeVCardEmails(vcard?: Partial<VCardPayload>): VCardEmail[] {
+  if (!vcard) return [];
+  if (Array.isArray(vcard.emails)) {
+    return vcard.emails
+      .filter((item): item is VCardEmail => Boolean(item) && typeof item.address === 'string')
+      .map((item) => ({
+        type: VALID_VCARD_EMAIL_TYPES.has(item.type) ? item.type : 'HOME',
+        address: item.address,
+      }));
+  }
+  if (typeof vcard.email === 'string' && vcard.email.trim()) {
+    return [{ type: 'HOME', address: vcard.email }];
+  }
+  return [];
+}
+
+export function getNextDefaultEmailType(existing: ReadonlyArray<VCardEmail>): VCardEmailType {
+  const used = new Set(existing.map((e) => e.type));
+  const preferredOrder: VCardEmailType[] = ['HOME', 'WORK', 'OTHER'];
+  return preferredOrder.find((t) => !used.has(t)) ?? 'HOME';
 }
 
 function escapeVCardValue(value: string): string {
@@ -125,8 +156,14 @@ export function encodeVCard(payload: VCardPayload): string {
       lines.push(`TEL;TYPE=${entry.type}:${cleanedNumber}`);
     }
   }
-  if (payload.email.trim()) {
-    lines.push(`EMAIL:${payload.email.trim()}`);
+  for (const entry of normalizeVCardEmails(payload)) {
+    const cleanedAddress = entry.address.trim().replace(/[\r\n]+/g, '');
+    if (!cleanedAddress) continue;
+    if (entry.type === 'OTHER') {
+      lines.push(`EMAIL:${cleanedAddress}`);
+    } else {
+      lines.push(`EMAIL;TYPE=${entry.type}:${cleanedAddress}`);
+    }
   }
   if (payload.url.trim()) {
     lines.push(`URL:${encodeUrl({ url: payload.url })}`);
@@ -311,7 +348,7 @@ export function createDefaultPayloadState(): QrPayloadState {
       organization: 'Acme Studio',
       title: 'Product Engineer',
       phones: [{ type: 'CELL', number: '+1-555-0100' }],
-      email: 'alex@example.com',
+      emails: [{ type: 'HOME', address: 'alex@example.com' }],
       url: 'https://example.com',
       street: '123 Maker Way',
       city: 'San Francisco',

@@ -28,7 +28,7 @@ describe('QR Payload Encoders', () => {
     expect(encodeText({ text: 'Hello\nWorld 123!' })).toBe('Hello\nWorld 123!');
   });
 
-  it('encodes vCard 3.0 with escaping for special characters and multiple phone numbers', () => {
+  it('encodes vCard 3.0 with escaping for special characters, multiple phones, and multiple emails', () => {
     const vcf = encodeVCard({
       firstName: 'Ada',
       lastName: 'Lovelace;Jr',
@@ -42,7 +42,12 @@ describe('QR Payload Encoders', () => {
         { type: 'OTHER', number: '+44-20-7946-0400' },
         { type: 'CELL', number: '   ' },
       ],
-      email: 'ada@example.com',
+      emails: [
+        { type: 'HOME', address: 'ada@home.example' },
+        { type: 'WORK', address: 'ada@work.example' },
+        { type: 'OTHER', address: 'ada@other.example' },
+        { type: 'HOME', address: '   ' },
+      ],
       url: 'example.org',
       street: '10 Downing St',
       city: 'London',
@@ -63,14 +68,17 @@ describe('QR Payload Encoders', () => {
     expect(vcf).toContain('TEL;TYPE=FAX:+44-20-7946-0300');
     expect(vcf).toContain('TEL:+44-20-7946-0400');
     expect(vcf.match(/^TEL/gm)).toHaveLength(5);
-    expect(vcf).toContain('EMAIL:ada@example.com');
+    expect(vcf).toContain('EMAIL;TYPE=HOME:ada@home.example');
+    expect(vcf).toContain('EMAIL;TYPE=WORK:ada@work.example');
+    expect(vcf).toContain('EMAIL:ada@other.example');
+    expect(vcf.match(/^EMAIL/gm)).toHaveLength(3);
     expect(vcf).toContain('URL:https://example.org');
     expect(vcf).toContain('ADR;TYPE=WORK:;;10 Downing St;London;;SW1A;UK');
     expect(vcf).toContain('NOTE:Line 1\\nLine 2');
     expect(vcf).toContain('END:VCARD');
   });
 
-  it('supports legacy single-phone vCard fallback and strips line breaks in phone numbers', () => {
+  it('supports legacy single-phone and single-email vCard fallback and strips line breaks', () => {
     const legacyVcf = encodeVCard({
       firstName: 'Grace',
       lastName: 'Hopper',
@@ -78,7 +86,8 @@ describe('QR Payload Encoders', () => {
       title: '',
       phones: undefined as unknown as [],
       phone: '+1-555-0199\r\nEMAIL:injected@example.com',
-      email: '',
+      emails: undefined as unknown as [],
+      email: 'grace@example.com\nNOTE:injected',
       url: '',
       street: '',
       city: '',
@@ -90,6 +99,8 @@ describe('QR Payload Encoders', () => {
 
     expect(legacyVcf).toContain('TEL;TYPE=CELL:+1-555-0199EMAIL:injected@example.com');
     expect(legacyVcf).not.toContain('\r\nEMAIL:injected@example.com');
+    expect(legacyVcf).toContain('EMAIL;TYPE=HOME:grace@example.comNOTE:injected');
+    expect(legacyVcf).not.toContain('\r\nNOTE:injected');
   });
 
   it('encodes Wi-Fi credentials with proper special character escaping and open networks', () => {

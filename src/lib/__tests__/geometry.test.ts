@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultStyleConfig, renderQrSvg } from '../qrRenderer';
 import { createDefaultStlConfig, generateQrStl } from '../stlGenerator';
+import type { StlOverlayRelief } from '../stlOverlay';
 import type { DotStyle, StlConfig } from '../types';
 
 /**
@@ -201,7 +202,43 @@ describe('Binary STL Watertight Manifold Generation', () => {
     {
       name: 'square dots on square plate with keychain hole',
       dotStyle: 'square',
-      stlPatch: { sizeMm: 50, baseThicknessMm: 2.2, reliefHeightMm: 0.8, baseShape: 'square', keychainHole: true },
+      stlPatch: {
+        sizeMm: 50,
+        baseThicknessMm: 2.2,
+        reliefHeightMm: 0.8,
+        baseShape: 'square',
+        attachment: 'keychain',
+      },
+    },
+    {
+      name: 'luggage tag with top strap slot on rounded plate',
+      dotStyle: 'rounded',
+      stlPatch: {
+        sizeMm: 65,
+        baseThicknessMm: 2.6,
+        reliefHeightMm: 0.8,
+        baseShape: 'rounded',
+        cornerRadiusMm: 6,
+        attachment: 'luggage-tag',
+        luggageSlotWidthMm: 16,
+        luggageSlotHeightMm: 4.5,
+        luggageHeaderHeightMm: 15,
+      },
+    },
+    {
+      name: 'luggage tag with top strap slot on circular plate',
+      dotStyle: 'dots',
+      stlPatch: {
+        sizeMm: 70,
+        baseThicknessMm: 2.6,
+        reliefHeightMm: 0.8,
+        baseShape: 'circle',
+        attachment: 'luggage-tag',
+        luggageSlotWidthMm: 16,
+        luggageSlotHeightMm: 4.5,
+        luggageHeaderHeightMm: 15,
+      },
+      circular: true,
     },
     {
       name: 'circular dots on circular plate with circular QR mode',
@@ -266,5 +303,94 @@ describe('Binary STL Watertight Manifold Generation', () => {
     const resCircular = generateQrStl('https://enghabu.github.io/qrcodes/', circularStyle, stlConfig);
 
     expect(resCircular.moduleSizeMm).toBeCloseTo(resSquare.moduleSizeMm, 4);
+  });
+
+  it('extrudes strictly watertight center vector polygon relief (with hole) and bitmap silhouette relief', () => {
+    const style = createDefaultStyleConfig();
+    style.overlay = {
+      ...style.overlay,
+      type: 'emoji',
+      emoji: '✈️',
+    };
+    const stlConfig: StlConfig = {
+      ...createDefaultStlConfig(),
+      attachment: 'luggage-tag',
+      sizeMm: 65,
+      baseThicknessMm: 2.6,
+      extrudeOverlay: true,
+    };
+
+    const baseline = generateQrStl('https://enghabu.github.io/qrcodes/p/luggage/#AbCdEfGhIjKlMnOpQrStUv', style, stlConfig, null);
+
+    // 1. Vector polygon with an inner hole (hollow square frame)
+    const vectorRelief: StlOverlayRelief = {
+      kind: 'polygons',
+      shapes: [
+        {
+          vertices: [
+            // Outer CCW (0..3)
+            { x: -0.45, y: -0.45 },
+            { x: 0.45, y: -0.45 },
+            { x: 0.45, y: 0.45 },
+            { x: -0.45, y: 0.45 },
+            // Inner hole CW (4..7)
+            { x: -0.2, y: -0.2 },
+            { x: -0.2, y: 0.2 },
+            { x: 0.2, y: 0.2 },
+            { x: 0.2, y: -0.2 },
+          ],
+          triangles: [
+            [0, 1, 7],
+            [0, 7, 4],
+            [1, 2, 6],
+            [1, 6, 7],
+            [2, 3, 5],
+            [2, 5, 6],
+            [3, 0, 4],
+            [3, 4, 5],
+          ],
+          loops: [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+          ],
+        },
+      ],
+    };
+
+    const withVector = generateQrStl(
+      'https://enghabu.github.io/qrcodes/p/luggage/#AbCdEfGhIjKlMnOpQrStUv',
+      style,
+      stlConfig,
+      vectorRelief,
+    );
+    expect(withVector.triangleCount).toBeGreaterThan(baseline.triangleCount);
+    expect(withVector.dimensionsMm.height).toBeCloseTo(80, 1);
+    const vecReport = inspectBinaryStl(withVector.buffer);
+    expect(vecReport.unmatchedEdges).toBe(0);
+    expect(vecReport.nonManifoldEdges).toBe(0);
+    expect(vecReport.signedVolume).toBeGreaterThan(0);
+
+    // 2. Bitmap silhouette (12x12 ring/cross pattern simulating an emoji/PNG)
+    const size = 12;
+    const cells = new Uint8Array(size * size);
+    for (let r = 2; r < 10; r++) {
+      for (let c = 2; c < 10; c++) {
+        if (r === 2 || r === 9 || c === 2 || c === 9 || r === c) {
+          cells[r * size + c] = 1;
+        }
+      }
+    }
+    const bitmapRelief: StlOverlayRelief = { kind: 'bitmap', width: size, height: size, cells };
+    const withBitmap = generateQrStl(
+      'https://enghabu.github.io/qrcodes/p/luggage/#AbCdEfGhIjKlMnOpQrStUv',
+      style,
+      stlConfig,
+      bitmapRelief,
+    );
+    expect(withBitmap.triangleCount).toBeGreaterThan(baseline.triangleCount);
+    const bmpReport = inspectBinaryStl(withBitmap.buffer);
+    expect(bmpReport.unmatchedEdges).toBe(0);
+    expect(bmpReport.nonManifoldEdges).toBe(0);
+    expect(bmpReport.signedVolume).toBeGreaterThan(0);
   });
 });

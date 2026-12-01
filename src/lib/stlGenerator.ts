@@ -6,11 +6,13 @@ import {
   isModuleExcavated,
   type QrMatrix,
 } from './qrMatrix';
+import type { StlOverlayRelief } from './stlOverlay';
 import type {
   DotStyle,
   EyeDotStyle,
   EyeFrameStyle,
   QrStyleConfig,
+  StlAttachmentType,
   StlConfig,
 } from './types';
 
@@ -119,6 +121,43 @@ class MeshBuilder {
       // Inner hole side wall (inward normal toward hole center)
       this.addTriangle(i1.x, i1.y, z0, i0.x, i0.y, z0, i0.x, i0.y, z1, partId);
       this.addTriangle(i1.x, i1.y, z0, i0.x, i0.y, z1, i1.x, i1.y, z1, partId);
+    }
+  }
+
+  /**
+   * Extrudes an arbitrary triangulated 2D polygon (with optional holes) from z0 to z1.
+   * Boundary loops must be CCW for outer contours and CW for holes, matching triangle winding.
+   * Produces a strictly watertight closed 2-manifold solid.
+   */
+  addExtrudedTriangulatedShape(
+    vertices: Pt2[],
+    triangles: ReadonlyArray<[number, number, number]>,
+    loops: ReadonlyArray<ReadonlyArray<number>>,
+    z0: number,
+    z1: number,
+    partId: number,
+  ): void {
+    if (vertices.length < 3 || triangles.length === 0 || z1 <= z0) return;
+
+    // Top cap (+Z, CCW) and bottom cap (-Z, CW)
+    for (const [ai, bi, ci] of triangles) {
+      const a = vertices[ai]!;
+      const b = vertices[bi]!;
+      const c = vertices[ci]!;
+      this.addTriangle(a.x, a.y, z1, b.x, b.y, z1, c.x, c.y, z1, partId);
+      this.addTriangle(a.x, a.y, z0, c.x, c.y, z0, b.x, b.y, z0, partId);
+    }
+
+    // Side walls around outer contour (CCW -> outward) and holes (CW -> inward)
+    for (const loop of loops) {
+      const n = loop.length;
+      if (n < 3) continue;
+      for (let i = 0; i < n; i++) {
+        const u = vertices[loop[i]!]!;
+        const v = vertices[loop[(i + 1) % n]!]!;
+        this.addTriangle(u.x, u.y, z0, v.x, v.y, z0, v.x, v.y, z1, partId);
+        this.addTriangle(u.x, u.y, z0, v.x, v.y, z1, u.x, u.y, z1, partId);
+      }
     }
   }
 
@@ -473,6 +512,84 @@ function addEyeDotSolid(
   mesh.addExtrudedConvexPolygon(pts, z0, z1, partId);
 }
 
+function addOverlayReliefSolids(
+  mesh: MeshBuilder,
+  relief: StlOverlayRelief,
+  spanMm: number,
+  z0: number,
+  z1: number,
+  partId: number,
+): void {
+  if (spanMm <= 0.5 || z1 <= z0) return;
+
+  if (relief.kind === 'polygons') {
+    for (const shape of relief.shapes) {
+      const scaledVerts: Pt2[] = shape.vertices.map((pt) => ({
+        x: pt.x * spanMm,
+        y: pt.y * spanMm,
+      }));
+      mesh.addExtrudedTriangulatedShape(scaledVerts, shape.triangles, shape.loops, z0, z1, partId);
+    }
+    return;
+  }
+
+  // Bitmap silhouette relief: horizontal run-length merged boxes with connected Y-overlap
+  const { width, height, cells } = relief;
+  if (width <= 0 || height <= 0) return;
+  const pxW = spanMm / width;
+  const pxH = spanMm / height;
+  const insetX = pxW * 0.015;
+  const insetY = pxH * 0.012;
+  const overlapY = pxH * 0.04;
+
+  const isSolid = (r: number, c: number): boolean => {
+    if (r < 0 || r >= height || c < 0 || c >= width) return false;
+    return cells[r * width + c] === 1;
+  };
+
+  for (let r = 0; r < height; r++) {
+    let c = 0;
+    while (c < width) {
+      if (!isSolid(r, c)) {
+        c++;
+        continue;
+      }
+      const cStart = c;
+      while (c < width && isSolid(r, c)) {
+        c++;
+      }
+      const cEnd = c - 1;
+
+      let touchesTop = false;
+      let touchesBottom = false;
+      for (let k = cStart; k <= cEnd; k++) {
+        if (isSolid(r - 1, k)) touchesTop = true;
+        if (isSolid(r + 1, k)) touchesBottom = true;
+      }
+
+      const xMin = (cStart - width / 2) * pxW + insetX;
+      const xMax = (cEnd + 1 - width / 2) * pxW - insetX;
+      // Row 0 is TOP (+Y), row height-1 is BOTTOM (-Y)
+      const yMax = (height / 2 - r) * pxH + (touchesTop ? overlapY : -insetY);
+      const yMin = (height / 2 - (r + 1)) * pxH - (touchesBottom ? overlapY : -insetY);
+
+      if (xMax <= xMin || yMax <= yMin) continue;
+
+      mesh.addExtrudedConvexPolygon(
+        [
+          { x: xMax, y: yMax },
+          { x: xMin, y: yMax },
+          { x: xMin, y: yMin },
+          { x: xMax, y: yMin },
+        ],
+        z0,
+        z1,
+        partId,
+      );
+    }
+  }
+}
+
 export interface StlGenerationResult {
   buffer: ArrayBuffer;
   triangleCount: number;
@@ -492,6 +609,7 @@ export function generateQrStl(
   data: string,
   style: QrStyleConfig,
   stlConfig: StlConfig,
+  overlayRelief?: StlOverlayRelief | null,
 ): StlGenerationResult {
   const effectiveEcc = getEffectiveErrorCorrection(style.errorCorrectionLevel, style.overlay);
   const matrix = generateQrMatrix(data, effectiveEcc);
@@ -525,9 +643,12 @@ export function generateQrStl(
     mesh.addExtrudedConvexPolygon(baseLoop, 0, baseZ, 0);
   }
 
-  // 2. Optional Keychain Hole Ring Tab at top (+Y)
+  // 2. Optional Top Attachment: Keychain Ring Hole OR Luggage Tag Slot at top (+Y)
   let totalHeightMm = sizeMm;
-  if (stlConfig.keychainHole) {
+  const attachment: StlAttachmentType =
+    stlConfig.attachment ?? (stlConfig.keychainHole ? 'keychain' : 'none');
+
+  if (attachment === 'keychain') {
     const holeD = Math.max(2, Math.min(12, stlConfig.keychainHoleDiameterMm));
     const wall = Math.max(1.8, Math.min(6, (stlConfig.keychainTabWidthMm - holeD) / 2 || 2.5));
     const innerR = holeD / 2;
@@ -536,9 +657,55 @@ export function generateQrStl(
     const tabCy = sizeMm / 2 + outerR * 0.62;
     const outerLoop = makeCircleLoop(0, tabCy, outerR, 32);
     const innerLoop = makeCircleLoop(0, tabCy, innerR, 32);
-    // Slight inset in Z (0.01..baseZ-0.01) avoids coplanar face fighting while remaining solid
+    // Slight inset in Z (0.005..baseZ-0.005) avoids coplanar face fighting while remaining solid
     mesh.addExtrudedAnnulus(outerLoop, innerLoop, 0.005, baseZ - 0.005, 0);
     totalHeightMm = sizeMm / 2 + tabCy + outerR;
+  } else if (attachment === 'luggage-tag') {
+    const slotW = Math.max(8, Math.min(sizeMm - 12, stlConfig.luggageSlotWidthMm || 16));
+    const slotH = Math.max(2.5, Math.min(10, stlConfig.luggageSlotHeightMm || 4.5));
+    const headerExtraH = Math.max(
+      slotH + 8,
+      Math.min(32, stlConfig.luggageHeaderHeightMm || 15),
+    );
+    const overlapY =
+      effectiveShape === 'circle'
+        ? Math.min(sizeMm * 0.16, 10)
+        : Math.max(4, Math.min(cornerR + 1.5, sizeMm * 0.22));
+    const headerTotalH = headerExtraH + overlapY;
+    const headerW =
+      effectiveShape === 'circle'
+        ? Math.max(slotW + 12, Math.min(sizeMm * 0.72, slotW + 22))
+        : sizeMm;
+    const headerTopY = sizeMm / 2 + headerExtraH;
+    const headerCy = headerTopY - headerTotalH / 2;
+    const slotCy = sizeMm / 2 + headerExtraH / 2;
+
+    const topR = Math.min(
+      effectiveShape === 'square' ? 2.5 : Math.max(cornerR, 5),
+      headerTotalH * 0.42,
+      headerW * 0.35,
+    );
+    const botR = Math.min(2, overlapY * 0.4);
+    const slotR = slotH / 2;
+
+    const outerLoop = makeUniformRoundedRectLoop(
+      0,
+      headerCy,
+      headerW,
+      headerTotalH,
+      [topR, topR, botR, botR],
+      8,
+    );
+    const innerLoop = makeUniformRoundedRectLoop(
+      0,
+      slotCy,
+      slotW,
+      slotH,
+      [slotR, slotR, slotR, slotR],
+      8,
+    );
+    mesh.addExtrudedAnnulus(outerLoop, innerLoop, 0.005, baseZ - 0.005, 0);
+    totalHeightMm = sizeMm + headerExtraH;
   }
 
   // Embed relief bottoms slightly into the base plate (0.04mm) for guaranteed slicer union
@@ -699,6 +866,15 @@ export function generateQrStl(
         );
       }
     }
+    // Center overlay 3D relief extrusion (uploaded SVG vector or emoji/image silhouette)
+    if (
+      stlConfig.extrudeOverlay !== false &&
+      overlayRelief &&
+      style.overlay.type !== 'none'
+    ) {
+      const overlaySpanMm = N * style.overlay.sizeRatio * pitch;
+      addOverlayReliefSolids(mesh, overlayRelief, overlaySpanMm, reliefZ0, reliefZ1, 1);
+    }
   }
 
   const maxZ = baseZ + Math.max(reliefH, borderH);
@@ -730,9 +906,14 @@ export function createDefaultStlConfig(): StlConfig {
     raisedBorder: true,
     borderWidthMm: 2.0,
     borderHeightMm: 0.8,
+    attachment: 'none',
     keychainHole: false,
     keychainHoleDiameterMm: 4.0,
     keychainTabWidthMm: 10.0,
+    luggageSlotWidthMm: 16.0,
+    luggageSlotHeightMm: 4.5,
+    luggageHeaderHeightMm: 15.0,
+    extrudeOverlay: true,
     inverted: false,
   };
 }

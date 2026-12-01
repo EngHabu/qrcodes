@@ -11,8 +11,19 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react';
-import { getNextDefaultPhoneType, VCARD_PHONE_TYPES } from '../lib/encoders';
-import type { QrContentType, QrPayloadState, VCardPhoneType, WifiEncryption } from '../lib/types';
+import {
+  getNextDefaultEmailType,
+  getNextDefaultPhoneType,
+  VCARD_EMAIL_TYPES,
+  VCARD_PHONE_TYPES,
+} from '../lib/encoders';
+import type {
+  QrContentType,
+  QrPayloadState,
+  VCardEmailType,
+  VCardPhoneType,
+  WifiEncryption,
+} from '../lib/types';
 
 interface PayloadFormProps {
   value: QrPayloadState;
@@ -195,25 +206,82 @@ export function PayloadForm({ value, onChange, encodedPreview }: PayloadFormProp
                 ))
               )}
             </div>
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="vc-email">Email</label>
-                <input
-                  id="vc-email"
-                  type="email"
-                  value={value.vcard.email}
-                  onChange={(e) => update('vcard', { email: e.target.value })}
-                />
+            <div className="sub-card">
+              <div className="group-header">
+                <span className="sub-label">Email Addresses</span>
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() =>
+                    update('vcard', {
+                      emails: [
+                        ...value.vcard.emails,
+                        { type: getNextDefaultEmailType(value.vcard.emails), address: '' },
+                      ],
+                    })
+                  }
+                >
+                  <Plus size={13} /> Add Email
+                </button>
               </div>
-              <div className="field">
-                <label htmlFor="vc-url">Website</label>
-                <input
-                  id="vc-url"
-                  type="url"
-                  value={value.vcard.url}
-                  onChange={(e) => update('vcard', { url: e.target.value })}
-                />
-              </div>
+              {value.vcard.emails.length === 0 ? (
+                <p className="hint-text">No email addresses added yet.</p>
+              ) : (
+                value.vcard.emails.map((emailEntry, idx) => (
+                  <div key={idx} className="phone-edit-row">
+                    <select
+                      aria-label={`Email ${idx + 1} type`}
+                      value={emailEntry.type}
+                      onChange={(e) => {
+                        const next = value.vcard.emails.map((em, i) =>
+                          i === idx ? { ...em, type: e.target.value as VCardEmailType } : em,
+                        );
+                        update('vcard', { emails: next });
+                      }}
+                    >
+                      {VCARD_EMAIL_TYPES.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      id={idx === 0 ? 'vc-email' : `vc-email-${idx}`}
+                      type="email"
+                      aria-label={`Email ${idx + 1} address`}
+                      placeholder="name@example.com"
+                      value={emailEntry.address}
+                      onChange={(e) => {
+                        const next = value.vcard.emails.map((em, i) =>
+                          i === idx ? { ...em, address: e.target.value } : em,
+                        );
+                        update('vcard', { emails: next });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Remove email ${idx + 1}`}
+                      onClick={() =>
+                        update('vcard', {
+                          emails: value.vcard.emails.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor="vc-url">Website</label>
+              <input
+                id="vc-url"
+                type="url"
+                value={value.vcard.url}
+                onChange={(e) => update('vcard', { url: e.target.value })}
+              />
             </div>
             <div className="field">
               <label htmlFor="vc-street">Street Address</label>

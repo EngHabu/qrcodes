@@ -4,20 +4,33 @@ import {
   Copy,
   Download,
   Globe,
+  Lock,
   Palette,
   QrCode,
   ShieldCheck,
   Sliders,
 } from 'lucide-react';
-import { lazy, Suspense, useMemo, useState } from 'react';
-import { createDefaultHostedDraft, HostedPanel } from './components/HostedPanel';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import {
+  buildHostedRecordFromDraft,
+  createDefaultHostedDraft,
+  HostedPanel,
+} from './components/HostedPanel';
 import { PayloadForm } from './components/PayloadForm';
 import { StlPanel } from './components/StlPanel';
 import { StylePanel } from './components/StylePanel';
 import { createDefaultPayloadState, encodeQrPayload, validateQrPayload } from './lib/encoders';
-import { getHostedPublicUrl, validateSlug } from './lib/hostedPages';
+import { buildEncryptedPublicUrl, isValidEncryptionKey } from './lib/hostedCrypto';
+import {
+  generateHostedPageHtml,
+  generateRedirectHtml,
+  getHostedPublicUrl,
+  sanitizeHostedRecord,
+  validateSlug,
+} from './lib/hostedPages';
 import { createDefaultStyleConfig, renderQrSvg, renderSvgToPngBlob } from './lib/qrRenderer';
 import { createDefaultStlConfig, generateQrStl } from './lib/stlGenerator';
+import { extractOverlayRelief, type StlOverlayRelief } from './lib/stlOverlay';
 import type { HostedMode } from './lib/types';
 
 const StlPreview3D = lazy(() =>
@@ -25,7 +38,7 @@ const StlPreview3D = lazy(() =>
 );
 
 type ControlTab = 'content' | 'style' | 'stl';
-type PreviewMode = '2d' | '3d';
+type PreviewMode = '2d' | '3d' | 'page';
 type PngResolution = 512 | 1024 | 2048 | 4096;
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -50,16 +63,57 @@ export function App() {
   const [hostedDraft, setHostedDraft] = useState(createDefaultHostedDraft);
   const [style, setStyle] = useState(createDefaultStyleConfig);
   const [stlConfig, setStlConfig] = useState(createDefaultStlConfig);
+  const [overlayRelief, setOverlayRelief] = useState<StlOverlayRelief | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (style.overlay.type === 'none') {
+      setOverlayRelief(null);
+      return;
+    }
+    extractOverlayRelief(style.overlay)
+      .then((relief) => {
+        if (!cancelled) setOverlayRelief(relief);
+      })
+      .catch(() => {
+        if (!cancelled) setOverlayRelief(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [style.overlay.type, style.overlay.emoji, style.overlay.imageDataUrl]);
 
   const directEncoded = useMemo(() => encodeQrPayload(payload), [payload]);
   const directValidation = useMemo(() => validateQrPayload(payload), [payload]);
 
   const hostedEncoded = useMemo(() => {
     if (validateSlug(hostedDraft.slug).valid) {
-      return getHostedPublicUrl(hostedDraft.kind, hostedDraft.slug);
+      const baseUrl = getHostedPublicUrl(hostedDraft.kind, hostedDraft.slug);
+      if (hostedDraft.encrypted && isValidEncryptionKey(hostedDraft.encryptionKey)) {
+        return buildEncryptedPublicUrl(baseUrl, hostedDraft.encryptionKey);
+      }
+      return baseUrl;
     }
     return 'https://enghabu.github.io/qrcodes/';
-  }, [hostedDraft.kind, hostedDraft.slug]);
+  }, [hostedDraft.kind, hostedDraft.slug, hostedDraft.encrypted, hostedDraft.encryptionKey]);
+
+  const hostedPreviewState = useMemo(() => {
+    if (mode !== 'hosted') return { html: '', error: null as string | null };
+    try {
+      const rawRecord = buildHostedRecordFromDraft(hostedDraft);
+      const sanitized = sanitizeHostedRecord(rawRecord);
+      const html =
+        sanitized.kind === 'redirect'
+          ? generateRedirectHtml(sanitized)
+          : generateHostedPageHtml(sanitized);
+      return { html, error: null as string | null };
+    } catch (err) {
+      return {
+        html: '',
+        error: err instanceof Error ? err.message : 'Preview unavailable for current draft.',
+      };
+    }
+  }, [mode, hostedDraft]);
 
   const effectivePayload = mode === 'direct' ? directEncoded : hostedEncoded;
   const payloadBytes = useMemo(
@@ -90,11 +144,11 @@ export function App() {
   const stlResult = useMemo(() => {
     if (!rendered2d) return null;
     try {
-      return generateQrStl(effectivePayload || ' ', style, stlConfig);
+      return generateQrStl(effectivePayload || ' ', style, stlConfig, overlayRelief);
     } catch {
       return null;
     }
-  }, [effectivePayload, style, stlConfig, rendered2d]);
+  }, [effectivePayload, style, stlConfig, overlayRelief, rendered2d]);
 
   const fileStem = useMemo(() => {
     if (mode === 'hosted' && hostedDraft.slug) {
@@ -151,6 +205,9 @@ export function App() {
     setStyle(nextStyle);
   };
 
+  const activePreviewMode: PreviewMode =
+    mode === 'direct' && previewMode === 'page' ? '2d' : previewMode;
+
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -171,6 +228,7 @@ export function App() {
             onClick={() => {
               setMode('direct');
               setActiveTab('content');
+              if (previewMode === 'page') setPreviewMode('2d');
             }}
           >
             <ShieldCheck size={15} />
@@ -182,6 +240,7 @@ export function App() {
             onClick={() => {
               setMode('hosted');
               setActiveTab('content');
+              setPreviewMode('page');
             }}
           >
             <Globe size={15} />
@@ -201,8 +260,10 @@ export function App() {
               </span>
             ) : (
               <span className="privacy-pill hosted">
-                <Globe size={14} /> Opt-in Hosted Mode — QR encodes a public GitHub Pages URL on{' '}
-                <code>enghabu.github.io/qrcodes</code>.
+                <Lock size={14} /> Hosted Mode —{' '}
+                {hostedDraft.encrypted
+                  ? 'encrypted in repo; decryption #key stays only in the QR code.'
+                  : 'unencrypted static page on enghabu.github.io/qrcodes.'}
               </span>
             )}
           </div>
@@ -223,7 +284,10 @@ export function App() {
               role="tab"
               aria-selected={activeTab === 'style'}
               className={activeTab === 'style' ? 'active' : ''}
-              onClick={() => setActiveTab('style')}
+              onClick={() => {
+                setActiveTab('style');
+                if (previewMode === 'page') setPreviewMode('2d');
+              }}
             >
               <Palette size={15} />
               <span>Design &amp; Style</span>
@@ -264,7 +328,13 @@ export function App() {
             {activeTab === 'style' && <StylePanel style={style} onChange={handleStyleChange} />}
 
             {activeTab === 'stl' && (
-              <StlPanel config={stlConfig} onChange={setStlConfig} stlResult={stlResult} />
+              <StlPanel
+                config={stlConfig}
+                onChange={setStlConfig}
+                stlResult={stlResult}
+                overlayType={style.overlay.type}
+                overlayRelief={overlayRelief}
+              />
             )}
           </div>
         </section>
@@ -273,32 +343,67 @@ export function App() {
         <aside className="preview-column" aria-label="Live Preview and Exports">
           <div className="preview-card">
             <div className="preview-header">
-              <div className="segmented-2">
+              <div className={mode === 'hosted' ? 'segmented-3' : 'segmented-2'}>
                 <button
                   type="button"
-                  className={previewMode === '2d' ? 'active' : ''}
+                  className={activePreviewMode === '2d' ? 'active' : ''}
                   onClick={() => setPreviewMode('2d')}
                 >
-                  2D Vector Preview
+                  {mode === 'hosted' ? '2D QR' : '2D Vector Preview'}
                 </button>
                 <button
                   type="button"
-                  className={previewMode === '3d' ? 'active' : ''}
+                  className={activePreviewMode === '3d' ? 'active' : ''}
                   onClick={() => setPreviewMode('3d')}
                 >
-                  3D STL Preview
+                  {mode === 'hosted' ? '3D STL' : '3D STL Preview'}
                 </button>
+                {mode === 'hosted' && (
+                  <button
+                    type="button"
+                    className={activePreviewMode === 'page' ? 'active' : ''}
+                    onClick={() => setPreviewMode('page')}
+                  >
+                    Page Preview
+                  </button>
+                )}
               </div>
             </div>
 
-            {qrRenderError || !rendered2d ? (
+            {activePreviewMode === 'page' ? (
+              hostedPreviewState.error || !hostedPreviewState.html ? (
+                <div className="stl-preview-fallback" role="alert">
+                  <strong>Preview unavailable</strong>
+                  <p className="error-text">
+                    {hostedPreviewState.error ?? 'Fill in valid hosted page fields to preview.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="hosted-preview-shell">
+                  <div className="hosted-preview-bar">
+                    <span>Live Page Preview</span>
+                    {hostedDraft.encrypted && (
+                      <span className="hosted-preview-badge">
+                        <Lock size={11} /> Stored encrypted in git
+                      </span>
+                    )}
+                  </div>
+                  <iframe
+                    title="Hosted page live preview"
+                    className="hosted-preview-frame"
+                    sandbox=""
+                    srcDoc={hostedPreviewState.html}
+                  />
+                </div>
+              )
+            ) : qrRenderError || !rendered2d ? (
               <div className="stl-preview-fallback" role="alert">
                 <strong>Unable to generate QR code</strong>
                 <p className="error-text">
                   {qrRenderError ?? 'Payload exceeds maximum QR code capacity.'}
                 </p>
               </div>
-            ) : previewMode === '2d' ? (
+            ) : activePreviewMode === '2d' ? (
               <div
                 className={`qr-stage ${style.transparentBackground ? 'checkerboard' : ''}`}
                 data-testid="qr-svg-preview"
@@ -397,7 +502,7 @@ export function App() {
                 <Box size={16} />
                 <span>
                   {stlResult
-                    ? `Download 3D STL (${stlConfig.sizeMm}mm · ${(stlResult.buffer.byteLength / 1024).toFixed(0)} KB)`
+                    ? `Download 3D STL (${stlResult.dimensionsMm.width.toFixed(0)}×${stlResult.dimensionsMm.height.toFixed(0)}mm · ${(stlResult.buffer.byteLength / 1024).toFixed(0)} KB)`
                     : 'Download 3D STL (unavailable)'}
                 </span>
               </button>

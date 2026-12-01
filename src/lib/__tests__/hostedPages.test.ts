@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listHostedSlugs } from '../githubApi';
+import { fetchHostedSlug, listHostedSlugs, publishHostedFile } from '../githubApi';
 import {
   buildEncryptedPublicUrl,
   decryptHostedRecord,
@@ -17,7 +17,9 @@ import {
   getHostedPublicUrl,
   getHostedRepoPath,
   normalizeSlug,
+  parseEditQueryFromLocation,
   parseEncryptedEnvelopeFromHtml,
+  parseHostedQrUrl,
   parseHostedRecordFromHtml,
   sanitizeSlugInput,
   validateHttpUrl,
@@ -309,5 +311,96 @@ describe('Hosted Pages Security & XSS Prevention', () => {
     expect(buildGitHubEditFileUrl('public/p/bio/index.html')).toBe(
       'https://github.com/EngHabu/qrcodes/edit/main/public/p/bio/index.html',
     );
+  });
+
+  it('parses hosted QR URLs and ?edit= deep links with #key fragments', () => {
+    const key = generateEncryptionKey();
+
+    expect(parseHostedQrUrl(`https://enghabu.github.io/qrcodes/p/luggage-tag/#${key}`)).toEqual({
+      kind: 'page',
+      slug: 'luggage-tag',
+      key,
+    });
+    expect(parseHostedQrUrl('https://enghabu.github.io/qrcodes/r/promo')).toEqual({
+      kind: 'redirect',
+      slug: 'promo',
+      key: undefined,
+    });
+    expect(parseHostedQrUrl(`p/alaa#${key}`)).toEqual({
+      kind: 'page',
+      slug: 'alaa',
+      key,
+    });
+    expect(parseHostedQrUrl('https://enghabu.github.io/qrcodes/')).toBeNull();
+    expect(parseHostedQrUrl('p/../etc')).toBeNull();
+
+    expect(parseEditQueryFromLocation('?edit=p/luggage-tag', `#${key}`)).toEqual({
+      kind: 'page',
+      slug: 'luggage-tag',
+      key,
+    });
+    expect(parseEditQueryFromLocation('?edit=r/promo', '')).toEqual({
+      kind: 'redirect',
+      slug: 'promo',
+      key: undefined,
+    });
+    expect(parseEditQueryFromLocation('', `#${key}`)).toBeNull();
+  });
+
+  it('fetches individual slugs via raw CDN (with API fallback) and publishes updates with latest SHA', async () => {
+    const key = generateEncryptionKey();
+    const record = {
+      kind: 'page' as const,
+      slug: 'luggage-tag',
+      pageType: 'vcard' as const,
+      title: 'Test Bag',
+      subtitle: '',
+      body: '',
+      links: [],
+      updatedAt: '2026-12-01T00:00:00Z',
+    };
+    const encHtml = generateEncryptedHostedHtml(await encryptHostedRecord(record, key));
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('https://raw.githubusercontent.com/EngHabu/qrcodes/main/public/p/luggage-tag/index.html')) {
+        return new Response(encHtml, { status: 200 });
+      }
+      if (url.includes('/contents/public/p/luggage-tag/index.html') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            sha: 'existing-sha-123',
+            encoding: 'base64',
+            path: 'public/p/luggage-tag/index.html',
+            content: Buffer.from(encHtml, 'utf8').toString('base64'),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/contents/public/p/luggage-tag/index.html') && init?.method === 'PUT') {
+        const payload = JSON.parse(String(init.body)) as { sha?: string; message?: string };
+        expect(payload.sha).toBe('existing-sha-123');
+        expect(payload.message).toContain('Update hosted QR page: luggage-tag');
+        return new Response(
+          JSON.stringify({ commit: { html_url: 'https://github.com/EngHabu/qrcodes/commit/abc' } }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const fetched = await fetchHostedSlug('page', 'luggage-tag');
+    expect(fetched?.encrypted).toBe(true);
+    expect(fetched?.envelope).toBeDefined();
+
+    const published = await publishHostedFile({
+      token: 'github_pat_test_token',
+      kind: 'page',
+      slug: 'luggage-tag',
+      htmlContent: encHtml,
+    });
+    expect(published.updated).toBe(true);
+    expect(published.commitUrl).toBe('https://github.com/EngHabu/qrcodes/commit/abc');
+    expect(fetchMock).toHaveBeenCalled();
   });
 });

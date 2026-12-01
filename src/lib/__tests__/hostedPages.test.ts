@@ -1,0 +1,210 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { listHostedSlugs } from '../githubApi';
+import {
+  buildGitHubNewFileUrl,
+  generateHostedPageHtml,
+  generateRedirectHtml,
+  getHostedPublicUrl,
+  getHostedRepoPath,
+  normalizeSlug,
+  parseHostedRecordFromHtml,
+  sanitizeSlugInput,
+  validateHttpUrl,
+  validateSafeLinkUrl,
+  validateSlug,
+} from '../hostedPages';
+
+describe('Hosted Pages Security & XSS Prevention', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('validates and normalizes slugs safely while allowing hyphens during typing', () => {
+    expect(sanitizeSlugInput('my-')).toBe('my-');
+    expect(sanitizeSlugInput('My Campaign ')).toBe('my-campaign-');
+    expect(sanitizeSlugInput('---my--link')).toBe('my-link');
+    expect(normalizeSlug('  My Campaign_2026! ')).toBe('my-campaign-2026');
+    expect(validateSlug('demo-link').valid).toBe(true);
+    expect(validateSlug('../etc/passwd').valid).toBe(false);
+    expect(validateSlug('a/b').valid).toBe(false);
+    expect(validateSlug('-bad').valid).toBe(false);
+    expect(validateSlug('index').valid).toBe(false);
+    expect(validateSlug('').valid).toBe(false);
+  });
+
+  it('skips invalid or reserved directories when listing hosted slugs', async () => {
+    const validHtml = generateRedirectHtml({
+      kind: 'redirect',
+      slug: 'demo-link',
+      targetUrl: 'https://example.com',
+      title: 'Demo',
+      updatedAt: '2026-11-30T00:00:00Z',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/contents/public/r?')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'Invalid_Folder', path: 'public/r/Invalid_Folder', type: 'dir', sha: '1' },
+            { name: 'api', path: 'public/r/api', type: 'dir', sha: '2' },
+            { name: 'demo-link', path: 'public/r/demo-link', type: 'dir', sha: '3' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/contents/public/r/demo-link/index.html')) {
+        return new Response(
+          JSON.stringify({
+            sha: 'abc',
+            encoding: 'base64',
+            path: 'public/r/demo-link/index.html',
+            content: Buffer.from(validHtml, 'utf8').toString('base64'),
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const items = await listHostedSlugs();
+    expect(items).toHaveLength(1);
+    expect(items[0]?.slug).toBe('demo-link');
+    expect(items[0]?.record?.kind).toBe('redirect');
+  });
+
+  it('rejects dangerous URL schemes in redirects and hosted links', () => {
+    const dangerous = [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(document.cookie)',
+      '   javascript:void(0)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      '//evil.example.com/phish',
+      'https://example.com/\nX-Header: bad',
+    ];
+
+    for (const bad of dangerous) {
+      expect(validateHttpUrl(bad).valid, `redirect should reject ${bad}`).toBe(false);
+      expect(validateSafeLinkUrl(bad).valid, `link should reject ${bad}`).toBe(false);
+    }
+
+    expect(validateHttpUrl('https://example.com/a?b=1').valid).toBe(true);
+    expect(validateHttpUrl('http://example.com').valid).toBe(true);
+    expect(validateHttpUrl('mailto:hi@example.com').valid).toBe(false);
+
+    expect(validateSafeLinkUrl('mailto:hi@example.com').valid).toBe(true);
+    expect(validateSafeLinkUrl('tel:+15550100').valid).toBe(true);
+  });
+
+  it('escapes XSS vectors and prevents </script> breakout in redirect HTML', () => {
+    const html = generateRedirectHtml({
+      kind: 'redirect',
+      slug: 'safe-redir',
+      targetUrl: 'https://example.com/search?q="><script>alert(1)</script>',
+      title: '</title><script>alert("xss")</script><img src=x onerror=alert(1)>',
+      updatedAt: '2026-11-30T00:00:00Z',
+    });
+
+    // Must not contain raw injected tags or unescaped breakout
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).not.toContain('<img src=x onerror=alert(1)>');
+    expect(html).not.toContain('</title><script>');
+    expect(html).toContain('Content-Security-Policy');
+    expect(html).toContain('&lt;/title&gt;&lt;script&gt;');
+
+    // Embedded JSON metadata must escape </script> so parsing round-trips safely
+    const parsed = parseHostedRecordFromHtml(html);
+    expect(parsed?.kind).toBe('redirect');
+    if (parsed?.kind === 'redirect') {
+      expect(parsed.slug).toBe('safe-redir');
+      expect(parsed.title).toContain('</title><script>alert("xss")</script>');
+      expect(parsed.targetUrl.startsWith('https://example.com/search')).toBe(true);
+    }
+  });
+
+  it('throws when attempting to generate redirect HTML with javascript: URL', () => {
+    expect(() =>
+      generateRedirectHtml({
+        kind: 'redirect',
+        slug: 'bad-redir',
+        targetUrl: 'javascript:alert(1)',
+        title: 'Bad',
+        updatedAt: '2026-11-30T00:00:00Z',
+      }),
+    ).toThrow(/Disallowed URL scheme/i);
+  });
+
+  it('generates zero-JS CSP-protected static HTML for hosted pages and escapes all fields', () => {
+    const html = generateHostedPageHtml({
+      kind: 'page',
+      slug: 'public-bio',
+      pageType: 'vcard',
+      title: '<script>evil()</script> & Co.',
+      subtitle: '" onclick="alert(1)',
+      body: 'Hello <b>world</b> </script><script>alert(2)</script>',
+      links: [
+        { label: '<img src=x onerror=alert(3)>Site', url: 'https://example.com/?a=1&b=2' },
+        { label: 'Email', url: 'mailto:public@example.com' },
+      ],
+      vcard: {
+        firstName: 'Ada',
+        lastName: '<script>x</script>',
+        organization: 'Open Lab',
+        email: 'public@example.com',
+        url: 'https://example.com',
+      },
+      updatedAt: '2026-11-30T00:00:00Z',
+    });
+
+    // Zero executable script blocks allowed by CSP
+    expect(html).toContain("content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\"");
+    expect(html).not.toContain('<script>evil()</script>');
+    expect(html).not.toContain('<img src=x onerror=alert(3)>');
+    expect(html).not.toContain('" onclick="alert(1)"');
+    expect(html).toContain('Save Contact (.vcf)');
+    expect(html).toContain('data:text/vcard;charset=utf-8,');
+
+    // Only the non-executable application/json script block exists
+    const scriptTags = html.match(/<script\b[^>]*>/gi) ?? [];
+    expect(scriptTags).toHaveLength(1);
+    expect(scriptTags[0]).toContain('type="application/json"');
+
+    // Round-trip metadata parsing
+    const parsed = parseHostedRecordFromHtml(html);
+    expect(parsed?.kind).toBe('page');
+    if (parsed?.kind === 'page') {
+      expect(parsed.title).toBe('<script>evil()</script> & Co.');
+      expect(parsed.links).toHaveLength(2);
+    }
+  });
+
+  it('rejects javascript: links in hosted public pages', () => {
+    expect(() =>
+      generateHostedPageHtml({
+        kind: 'page',
+        slug: 'bad-page',
+        pageType: 'bio',
+        title: 'Test',
+        subtitle: '',
+        body: '',
+        links: [{ label: 'Click me', url: 'javascript:alert(1)' }],
+        updatedAt: '2026-11-30T00:00:00Z',
+      }),
+    ).toThrow(/Disallowed link scheme/i);
+  });
+
+  it('builds repo paths, public URLs, and zero-token GitHub new-file URLs', () => {
+    expect(getHostedRepoPath('redirect', 'promo')).toBe('public/r/promo/index.html');
+    expect(getHostedPublicUrl('redirect', 'promo')).toBe(
+      'https://enghabu.github.io/qrcodes/r/promo/',
+    );
+    expect(getHostedRepoPath('page', 'bio')).toBe('public/p/bio/index.html');
+    expect(getHostedPublicUrl('page', 'bio')).toBe('https://enghabu.github.io/qrcodes/p/bio/');
+
+    const ghUrl = buildGitHubNewFileUrl('public/r/promo/index.html', '<html></html>', 'Add promo');
+    expect(ghUrl).toContain('https://github.com/EngHabu/qrcodes/new/main?');
+    expect(ghUrl).toContain('filename=public%2Fr%2Fpromo%2Findex.html');
+  });
+});

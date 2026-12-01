@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Encrypted QR Page</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: linear-gradient(160deg, #0f172a 0%, #1e293b 100%); color: #f8fafc; min-height: 100vh; margin: 0; padding: 1.5rem 1rem; display: flex; align-items: center; justify-content: center; }
+    .card { width: 100%; max-width: 30rem; background: rgba(30, 41, 59, 0.92); border: 1px solid #334155; border-radius: 1.25rem; padding: 1.75rem; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.35); }
+    h1 { font-size: 1.45rem; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
+    .subtitle { color: #94a3b8; margin: 0 0 1.15rem; font-size: 0.96rem; }
+    .body-text { color: #e2e8f0; line-height: 1.6; white-space: pre-wrap; margin-bottom: 1.25rem; font-size: 0.95rem; }
+    .links { display: flex; flex-direction: column; gap: 0.65rem; margin-top: 1rem; }
+    .link-btn { display: block; text-align: center; padding: 0.78rem 1rem; border-radius: 0.75rem; background: #0f172a; border: 1px solid #334155; color: #f8fafc; text-decoration: none; font-weight: 500; transition: border-color 0.15s, background 0.15s; }
+    .link-btn:hover { border-color: #38bdf8; background: #172554; }
+    .meta-list { margin: 1rem 0 1.25rem; padding: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+    .meta-list div { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #334155; padding-bottom: 0.5rem; font-size: 0.9rem; }
+    .meta-list dt { color: #94a3b8; flex-shrink: 0; }
+    .meta-list dd { margin: 0; text-align: right; word-break: break-word; }
+    .meta-list a { color: #38bdf8; text-decoration: none; }
+    .btn-primary { display: block; width: 100%; text-align: center; background: #38bdf8; color: #0f172a; font-weight: 700; text-decoration: none; padding: 0.82rem 1.2rem; border-radius: 0.75rem; margin-top: 1rem; border: none; font: inherit; cursor: pointer; }
+    .unlock-row { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 1rem; }
+    .unlock-row input { width: 100%; border-radius: 0.65rem; border: 1px solid #334155; background: #0f172a; color: #f8fafc; padding: 0.72rem 0.85rem; font: inherit; font-size: 0.92rem; }
+    footer { margin-top: 1.5rem; text-align: center; font-size: 0.76rem; color: #64748b; }
+  </style>
+</head>
+<body>
+  <main id="app-card" class="card">
+    <h1>Encrypted QR Page</h1>
+    <p class="subtitle">Decrypting locally in your browser…</p>
+  </main>
+  <script id="qr-enc" type="application/json">{"v":1,"alg":"A128GCM","iv":"f4ET5SjlAKjISMnv","ct":"iHNu7MHkhVLsPjfKZNtxY0nR_L4WL3jqRvDGg9dErzziyM71Cyc4TuF4AKOMpmi8Wa5L4_uWB0pAvO6giPx8mRYbCY8lcU87I3oXk42IHYnz58yXX0Gfk3yBnaRJVCfwJB4kMngdOhZc8cVxY5dTbf7UQw5JNjuu7XquRT9XpvOu8-nIusBceP27UANQC3LmGSW3ISCHtUs5XoWQZg7HopUtOPnvZTKpelMkPUowR8wRdQUZjNYcm8e1cbJmSFcDK5IeC4od0y_M_FKuZ49LCVpETcYHWThNXQGYVpC02vrcrosJScK3zJ4TkeE8VIrXHOU9-Dr0wKT-F0rZ0mmkz46fu9WaM00NOy9D0vZCUxnwbY1RRC3q98D8eaMMMSdnDiGZrwzPy-BNlrsKfu44cYXslTdmXEBvN4RiIgeVDOje5TXXmSGaaek6Xzxjs0JTs70jLs3gLZZDuAkIRupjOoVSLPpHw5NKcRltxIsrM4R4JOQr0crfFJmPGGV4722oz6ZQ6VfavhYmaSJXUQoWyhMv9tKJmOZ2biVfi3TVCi2cg39aiofgdXhtnejb7lcErxjMxoF3NBu60d3MxRjK9QLdDnmHVfYo6H7QRrVLRaQVN5_1pXBEYkrb_Jgg93VpplbwTGuE1ducXXtfwSIUpQhnPWwnBqOCA5lzcve-4p68f1EkVnCNwlWsuDOJ8O205gv3wrhiUiH7TsQ9ecRdi5BSSn0Aa5M0E5J_asHoxnnwcpQi0D2qr5GOFRTQpaIKuFIi1v9SY6cr0f7vATZuNGMsexQ"}</script>
+  <script src="../../decrypt.js" defer></script>
+</body>
+</html>
